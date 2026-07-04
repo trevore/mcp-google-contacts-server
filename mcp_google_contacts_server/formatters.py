@@ -56,10 +56,7 @@ def format_contacts_list(contacts: List[Dict[str, Any]]) -> str:
     """
     if not contacts:
         return "No contacts found."
-        
-    if isinstance(contacts, dict) and "status" in contacts and contacts["status"] == "error":
-        return f"Error: {contacts.get('message', 'Unknown error')}"
-        
+
     parts = []
     
     for i, contact in enumerate(contacts, 1):

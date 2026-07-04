@@ -1,5 +1,9 @@
-"""MCP tools implementation for Google Contacts."""
-import asyncio
+"""MCP tools implementation for Google Contacts.
+
+Tools are deliberately synchronous (`def`, not `async def`): the Google API
+client is blocking, and FastMCP runs sync tools in a worker thread so a slow
+Google call doesn't stall the event loop for concurrent requests.
+"""
 from typing import Dict, List, Optional, Any, Union
 from fastmcp import FastMCP
 import traceback
@@ -10,6 +14,9 @@ from mcp_google_contacts_server.config import config, log
 
 # Global service instance
 contacts_service = None
+
+SERVICE_UNAVAILABLE = ("Error: Google Contacts service is not available. "
+                       "Please check your credentials.")
 
 def init_service() -> Optional[GoogleContactsService]:
     """Initialize and return a Google Contacts service instance.
@@ -59,7 +66,7 @@ def register_tools(mcp: FastMCP) -> None:
     """
     
     @mcp.tool()
-    async def list_contacts(name_filter: Optional[str] = None, max_results: int = 100) -> str:
+    def list_contacts(name_filter: Optional[str] = None, max_results: int = 100) -> str:
         """List all contacts or filter by name.
         
         Args:
@@ -68,8 +75,8 @@ def register_tools(mcp: FastMCP) -> None:
         """
         service = init_service()
         if not service:
-            return "Error: Google Contacts service is not available. Please check your credentials."
-        
+            return SERVICE_UNAVAILABLE
+
         try:
             contacts = service.list_contacts(name_filter, max_results)
             return format_contacts_list(contacts)
@@ -77,7 +84,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to list contacts - {str(e)}"
 
     @mcp.tool()
-    async def get_contact(identifier: str) -> str:
+    def get_contact(identifier: str) -> str:
         """Get a contact by resource name or email.
         
         Args:
@@ -85,8 +92,8 @@ def register_tools(mcp: FastMCP) -> None:
         """
         service = init_service()
         if not service:
-            return "Error: Google Contacts service is not available. Please check your credentials."
-        
+            return SERVICE_UNAVAILABLE
+
         try:
             contact = service.get_contact(identifier)
             return format_contact(contact)
@@ -94,7 +101,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to get contact - {str(e)}"
 
     @mcp.tool()
-    async def create_contact(given_name: str, family_name: Optional[str] = None, 
+    def create_contact(given_name: str, family_name: Optional[str] = None, 
                            email: Optional[str] = None, phone: Optional[str] = None) -> str:
         """Create a new contact.
         
@@ -106,8 +113,8 @@ def register_tools(mcp: FastMCP) -> None:
         """
         service = init_service()
         if not service:
-            return "Error: Google Contacts service is not available. Please check your credentials."
-        
+            return SERVICE_UNAVAILABLE
+
         try:
             contact = service.create_contact(
                 given_name, 
@@ -120,7 +127,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to create contact - {str(e)}"
 
     @mcp.tool()
-    async def update_contact(resource_name: str, given_name: Optional[str] = None, 
+    def update_contact(resource_name: str, given_name: Optional[str] = None, 
                            family_name: Optional[str] = None, email: Optional[str] = None,
                            phone: Optional[str] = None) -> str:
         """Update an existing contact.
@@ -134,8 +141,8 @@ def register_tools(mcp: FastMCP) -> None:
         """
         service = init_service()
         if not service:
-            return "Error: Google Contacts service is not available. Please check your credentials."
-        
+            return SERVICE_UNAVAILABLE
+
         try:
             contact = service.update_contact(
                 resource_name,
@@ -149,7 +156,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to update contact - {str(e)}"
 
     @mcp.tool()
-    async def delete_contact(resource_name: str) -> str:
+    def delete_contact(resource_name: str) -> str:
         """Delete a contact by resource name.
         
         Args:
@@ -157,8 +164,8 @@ def register_tools(mcp: FastMCP) -> None:
         """
         service = init_service()
         if not service:
-            return "Error: Google Contacts service is not available. Please check your credentials."
-        
+            return SERVICE_UNAVAILABLE
+
         try:
             result = service.delete_contact(resource_name)
             if result.get('success'):
@@ -169,7 +176,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to delete contact - {str(e)}"
 
     @mcp.tool()
-    async def search_contacts(query: str, max_results: int = 10) -> str:
+    def search_contacts(query: str, max_results: int = 10) -> str:
         """Search contacts by name, email, or phone number.
         
         Args:
@@ -178,21 +185,22 @@ def register_tools(mcp: FastMCP) -> None:
         """
         service = init_service()
         if not service:
-            return "Error: Google Contacts service is not available. Please check your credentials."
-        
+            return SERVICE_UNAVAILABLE
+
         try:
-            # Get all contacts and filter locally with more flexible search
-            all_contacts = service.list_contacts(max_results=max(100, max_results*2))
+            # Fetch the full contact list (paginated, capped) and filter
+            # locally across name, email and phone
+            all_contacts = service.list_contacts(max_results=service.FETCH_CAP)
             
             query = query.lower()
             matches = []
             
             for contact in all_contacts:
-                if (query in contact.get('displayName', '').lower() or
-                    query in contact.get('givenName', '').lower() or
-                    query in contact.get('familyName', '').lower() or
-                    query in str(contact.get('email', '')).lower() or
-                    query in str(contact.get('phone', '')).lower()):
+                if (query in (contact.get('displayName') or '').lower() or
+                    query in (contact.get('givenName') or '').lower() or
+                    query in (contact.get('familyName') or '').lower() or
+                    query in (contact.get('email') or '').lower() or
+                    query in (contact.get('phone') or '').lower()):
                     matches.append(contact)
                     
                 if len(matches) >= max_results:
@@ -206,7 +214,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to search contacts - {str(e)}"
 
     @mcp.tool()
-    async def list_workspace_users(query: Optional[str] = None, max_results: int = 50) -> str:
+    def list_workspace_users(query: Optional[str] = None, max_results: int = 50) -> str:
         """List Google Workspace users in your organization's directory.
         
         This tool allows you to search and list users in your Google Workspace directory,
@@ -218,8 +226,8 @@ def register_tools(mcp: FastMCP) -> None:
         """
         service = init_service()
         if not service:
-            return "Error: Google Contacts service is not available. Please check your credentials."
-        
+            return SERVICE_UNAVAILABLE
+
         try:
             workspace_users = service.list_directory_people(query=query, max_results=max_results)
             return format_directory_people(workspace_users, query)
@@ -227,7 +235,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to list Google Workspace users - {str(e)}"
 
     @mcp.tool()
-    async def search_directory(query: str, max_results: int = 20) -> str:
+    def search_directory(query: str, max_results: int = 20) -> str:
         """Search for people specifically in the Google Workspace directory.
         
         This performs a more targeted search of your organization's directory.
@@ -238,8 +246,8 @@ def register_tools(mcp: FastMCP) -> None:
         """
         service = init_service()
         if not service:
-            return "Error: Google Contacts service is not available. Please check your credentials."
-        
+            return SERVICE_UNAVAILABLE
+
         try:
             results = service.search_directory(query, max_results)
             return format_directory_people(results, query)
@@ -247,7 +255,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to search directory - {str(e)}"
 
     @mcp.tool()
-    async def get_other_contacts(max_results: int = 50) -> str:
+    def get_other_contacts(max_results: int = 50) -> str:
         """Retrieve contacts from the 'Other contacts' section.
         
         Other contacts are people you've interacted with but haven't added to your contacts list.
@@ -258,8 +266,8 @@ def register_tools(mcp: FastMCP) -> None:
         """
         service = init_service()
         if not service:
-            return "Error: Google Contacts service is not available. Please check your credentials."
-        
+            return SERVICE_UNAVAILABLE
+
         try:
             other_contacts = service.get_other_contacts(max_results)
             

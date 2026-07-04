@@ -17,7 +17,28 @@ class GoogleContactsError(Exception):
 
 class GoogleContactsService:
     """Service to interact with Google Contacts API."""
-    
+
+    # Upper bound on contacts fetched for client-side filtering/search.
+    FETCH_CAP = 10000
+
+    def _paged(self, make_request, item_key: str, max_results: int) -> List[Dict]:
+        """Collect up to max_results items across all response pages.
+
+        Args:
+            make_request: Callable taking a page token (or None) and returning
+                an unexecuted googleapiclient request.
+            item_key: Response key holding the list of items.
+            max_results: Stop once this many items are collected.
+        """
+        items: List[Dict] = []
+        page_token = None
+        while True:
+            response = make_request(page_token).execute()
+            items.extend(response.get(item_key, []))
+            page_token = response.get('nextPageToken')
+            if not page_token or len(items) >= max_results:
+                return items[:max_results]
+
     def __init__(self, credentials_info: Optional[Dict[str, Any]] = None, token_path: Optional[Path] = None):
         """Initialize the Google Contacts service with credentials info.
         
@@ -90,74 +111,100 @@ class GoogleContactsService:
     
     def _authenticate(self):
         """Authenticate with Google using credentials info.
-        
+
         Returns:
             Authenticated Google service client
-            
+
         Raises:
             GoogleContactsError: If authentication fails
         """
         try:
-            creds = None
-            token_path = self.token_path
-            
-            # Ensure token directory exists
-            token_path.parent.mkdir(parents=True, exist_ok=True)
-            
-            # Check if we have existing token
-            if token_path.exists():
-                with open(token_path, 'r') as token_file:
-                    creds = Credentials.from_authorized_user_info(
-                        json.load(token_file), config.scopes)
-            
-            # Check for refresh token in environment
-            refresh_token = os.environ.get("GOOGLE_REFRESH_TOKEN") or config.google_refresh_token
-            if not creds and refresh_token and self.credentials_info:
-                client_id = self.credentials_info["installed"]["client_id"]
-                client_secret = self.credentials_info["installed"]["client_secret"]
-                
-                creds = Credentials(
-                    None,  # No access token initially
-                    refresh_token=refresh_token,
-                    token_uri="https://oauth2.googleapis.com/token",
-                    client_id=client_id,
-                    client_secret=client_secret,
-                    scopes=config.scopes
-                )
-            
-            # If credentials don't exist or are invalid, go through auth flow
-            if not creds or not creds.valid:
-                if creds and creds.expired and creds.refresh_token:
-                    creds.refresh(Request())
-                else:
-                    if not self.credentials_info:
-                        raise GoogleContactsError(
-                            "No valid credentials found and no credentials info provided for authentication."
-                        )
-                    
-                    flow = InstalledAppFlow.from_client_config(
-                        self.credentials_info, config.scopes)
-                    creds = flow.run_local_server(port=0)
-                
-                # Save the credentials for future use (owner-only perms; this
-                # file holds a long-lived refresh token).
-                with open(token_path, 'w') as token:
-                    token.write(creds.to_json())
+            creds = self._load_credentials()
+            changed = False
+
+            # A refresh token alone (env-minted creds, or an expired cached
+            # token) is enough to get a fresh access token without a browser.
+            if creds and not creds.valid and creds.refresh_token:
                 try:
-                    os.chmod(token_path, 0o600)
-                except OSError:
-                    pass
-                    
-                # Never print the refresh token (long-lived credential); it is
-                # already persisted to token_path above.
-                if creds.refresh_token:
-                    log("New credentials obtained and saved.")
-            
+                    creds.refresh(Request())
+                    changed = True
+                except Exception as e:
+                    log(f"Token refresh failed: {e}")
+                    creds = None
+
+            if not creds or not creds.valid:
+                creds = self._run_interactive_flow()
+                changed = True
+
+            if changed:
+                self._save_credentials(creds)
+
             # Build and return the Google Contacts service
             return build('people', 'v1', credentials=creds)
-        
+
+        except GoogleContactsError:
+            raise
         except Exception as e:
             raise GoogleContactsError(f"Authentication failed: {str(e)}")
+
+    def _load_credentials(self) -> Optional[Credentials]:
+        """Load credentials from the token file, else mint from a refresh token in env.
+
+        A cached token whose scopes no longer cover config.scopes is discarded,
+        so a scope addition forces re-auth instead of silent 403s.
+        """
+        if self.token_path.exists():
+            with open(self.token_path, 'r') as token_file:
+                info = json.load(token_file)
+            saved_scopes = set(info.get('scopes') or [])
+            if set(config.scopes).issubset(saved_scopes):
+                return Credentials.from_authorized_user_info(info, config.scopes)
+            log("Cached token is missing newly required scopes; re-authenticating.")
+
+        refresh_token = os.environ.get("GOOGLE_REFRESH_TOKEN") or config.google_refresh_token
+        if refresh_token and self.credentials_info:
+            client_conf = (self.credentials_info.get("installed")
+                           or self.credentials_info.get("web") or {})
+            return Credentials(
+                None,  # No access token initially
+                refresh_token=refresh_token,
+                token_uri="https://oauth2.googleapis.com/token",
+                client_id=client_conf.get("client_id"),
+                client_secret=client_conf.get("client_secret"),
+                scopes=config.scopes
+            )
+        return None
+
+    def _run_interactive_flow(self) -> Credentials:
+        """Run the browser OAuth consent flow, or fail fast where none can exist."""
+        if os.environ.get("MCP_NONINTERACTIVE"):
+            raise GoogleContactsError(
+                "No valid credentials and interactive auth is disabled "
+                "(MCP_NONINTERACTIVE is set). Mount a valid token.json or set "
+                "GOOGLE_REFRESH_TOKEN."
+            )
+        if not self.credentials_info:
+            raise GoogleContactsError(
+                "No valid credentials found and no credentials info provided for authentication."
+            )
+        flow = InstalledAppFlow.from_client_config(self.credentials_info, config.scopes)
+        return flow.run_local_server(port=0)
+
+    def _save_credentials(self, creds: Credentials) -> None:
+        # Owner-only perms on dir and file; the file holds a long-lived refresh
+        # token. Never log the token itself.
+        self.token_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.token_path.parent, 0o700)
+        except OSError:
+            pass
+        with open(self.token_path, 'w') as token:
+            token.write(creds.to_json())
+        try:
+            os.chmod(self.token_path, 0o600)
+        except OSError:
+            pass
+        log("New credentials obtained and saved.")
     
     def list_contacts(self, name_filter: Optional[str] = None, 
                      max_results: int = None) -> List[Dict[str, Any]]:
@@ -174,55 +221,34 @@ class GoogleContactsService:
             GoogleContactsError: If API request fails
         """
         max_results = max_results or config.default_max_results
-        
+
         try:
-            # Get list of connections (contacts)
-            results = self.service.people().connections().list(
-                resourceName='people/me',
-                pageSize=max_results,
-                personFields='names,emailAddresses,phoneNumbers',
-                sortOrder='FIRST_NAME_ASCENDING'
-            ).execute()
-            
-            connections = results.get('connections', [])
-            
-            if not connections:
-                return []
-            
+            # A name filter is applied client-side, so matches can hide deep in
+            # the list — scan up to the fetch cap instead of max_results pages.
+            fetch_cap = self.FETCH_CAP if name_filter else max_results
+            people = self._paged(
+                lambda page_token: self.service.people().connections().list(
+                    resourceName='people/me',
+                    pageSize=min(fetch_cap, 1000),
+                    personFields='names,emailAddresses,phoneNumbers',
+                    sortOrder='FIRST_NAME_ASCENDING',
+                    pageToken=page_token
+                ),
+                'connections',
+                fetch_cap
+            )
+
             contacts = []
-            for person in connections:
-                names = person.get('names', [])
-                if not names:
+            for person in people:
+                contact = self._format_contact(person)
+                if name_filter and name_filter.lower() not in contact['displayName'].lower():
                     continue
-                
-                name = names[0]
-                given_name = name.get('givenName', '')
-                family_name = name.get('familyName', '')
-                display_name = name.get('displayName', '')
-                
-                # Apply name filter if provided
-                if name_filter and name_filter.lower() not in display_name.lower():
-                    continue
-                
-                # Get email addresses
-                emails = person.get('emailAddresses', [])
-                email = emails[0].get('value') if emails else None
-                
-                # Get phone numbers
-                phones = person.get('phoneNumbers', [])
-                phone = phones[0].get('value') if phones else None
-                
-                contacts.append({
-                    'resourceName': person.get('resourceName'),
-                    'givenName': given_name,
-                    'familyName': family_name,
-                    'displayName': display_name,
-                    'email': email,
-                    'phone': phone
-                })
-            
+                contacts.append(contact)
+                if len(contacts) >= max_results:
+                    break
+
             return contacts
-        
+
         except HttpError as error:
             raise GoogleContactsError(f"Error listing contacts: {error}")
     
@@ -245,14 +271,14 @@ class GoogleContactsService:
             if identifier.startswith('people/'):
                 # Determine which API to use based on parameters
                 if use_directory_api:
-                    # For directory contacts
+                    # Directory contacts carry organization info
                     try:
-                        person = self.service.people().people().get(
+                        person = self.service.people().get(
                             resourceName=identifier,
                             personFields='names,emailAddresses,phoneNumbers,organizations'
                         ).execute()
                     except HttpError:
-                        # Fall back to standard contacts API if directory API fails
+                        # Fall back to the plain field set if organizations is not readable
                         person = self.service.people().get(
                             resourceName=identifier,
                             personFields='names,emailAddresses,phoneNumbers'
@@ -267,7 +293,7 @@ class GoogleContactsService:
                 return self._format_contact(person)
             else:
                 # Assume it's an email address and search for it
-                contacts = self.list_contacts()
+                contacts = self.list_contacts(max_results=self.FETCH_CAP)
                 for contact in contacts:
                     if contact.get('email') == identifier:
                         return contact
@@ -311,10 +337,27 @@ class GoogleContactsService:
         except HttpError as error:
             raise GoogleContactsError(f"Error creating contact: {error}")
     
-    def update_contact(self, resource_name: str, given_name: Optional[str] = None, 
+    @staticmethod
+    def _slim_entries(entries: List[Dict]) -> List[Dict]:
+        """Strip API metadata from email/phone entries, keeping value and type."""
+        slim = []
+        for entry in entries:
+            if not entry.get('value'):
+                continue
+            slimmed = {'value': entry['value']}
+            if entry.get('type'):
+                slimmed['type'] = entry['type']
+            slim.append(slimmed)
+        return slim
+
+    def update_contact(self, resource_name: str, given_name: Optional[str] = None,
                       family_name: Optional[str] = None, email: Optional[str] = None,
                       phone: Optional[str] = None) -> Dict:
-        """Update an existing contact."""
+        """Update an existing contact.
+
+        email/phone replace the contact's primary entry; any additional
+        emails/phones on the contact are preserved.
+        """
         try:
             # Get the etag for the contact first
             person = self.service.people().get(
@@ -337,14 +380,16 @@ class GoogleContactsService:
                 }]
                 update_fields.append('names')
             
-            # Update email if provided
+            # Update primary email if provided, preserving additional entries
             if email:
-                update_person['emailAddresses'] = [{'value': email}]
+                rest = self._slim_entries(person.get('emailAddresses', [])[1:])
+                update_person['emailAddresses'] = [{'value': email}] + rest
                 update_fields.append('emailAddresses')
-            
-            # Update phone if provided
+
+            # Update primary phone if provided, preserving additional entries
             if phone:
-                update_person['phoneNumbers'] = [{'value': phone}]
+                rest = self._slim_entries(person.get('phoneNumbers', [])[1:])
+                update_person['phoneNumbers'] = [{'value': phone}] + rest
                 update_fields.append('phoneNumbers')
             
             # Execute update
@@ -385,47 +430,37 @@ class GoogleContactsService:
             List of formatted directory contact dictionaries
         """
         try:
-            # Check if directory API access is available
             directory_fields = 'names,emailAddresses,organizations,phoneNumbers'
-            
+            sources = ['DIRECTORY_SOURCE_TYPE_DOMAIN_CONTACT', 'DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE']
+
             # Build the request, with or without a query
             if query:
-                request = self.service.people().searchDirectoryPeople(
-                    query=query,
-                    readMask=directory_fields,
-                    sources=['DIRECTORY_SOURCE_TYPE_DOMAIN_CONTACT', 'DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE'],
-                    pageSize=max_results
-                )
+                def make_request(page_token):
+                    return self.service.people().searchDirectoryPeople(
+                        query=query,
+                        readMask=directory_fields,
+                        sources=sources,
+                        pageSize=min(max_results, 500),
+                        pageToken=page_token
+                    )
             else:
-                request = self.service.people().listDirectoryPeople(
-                    readMask=directory_fields,
-                    sources=['DIRECTORY_SOURCE_TYPE_DOMAIN_CONTACT', 'DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE'],
-                    pageSize=max_results
-                )
-            
-            # Execute the request
-            response = request.execute()
+                def make_request(page_token):
+                    return self.service.people().listDirectoryPeople(
+                        readMask=directory_fields,
+                        sources=sources,
+                        pageSize=min(max_results, 1000),
+                        pageToken=page_token
+                    )
 
-            
-            # Process the results
-            people = response.get('people', [])
-            if not people:
-                return []
-            
-            # Format each person entry
-            directory_contacts = []
-            for person in people:
-                contact = self._format_directory_person(person)
-                directory_contacts.append(contact)
-            
-            return directory_contacts
-            
+            people = self._paged(make_request, 'people', max_results)
+            return [self._format_directory_person(person) for person in people]
+
         except HttpError as error:
             # Handle gracefully if not a Google Workspace account
             if error.resp.status == 403:
                 log("Directory API access forbidden. This may not be a Google Workspace account.")
                 return []
-            raise Exception(f"Error listing directory people: {error}")
+            raise GoogleContactsError(f"Error listing directory people: {error}")
     
     def search_directory(self, query: str, max_results: int = 20) -> List[Dict]:
         """Search for people in the Google Workspace directory.
@@ -440,32 +475,24 @@ class GoogleContactsService:
             List of matching directory contact dictionaries
         """
         try:
-            response = self.service.people().searchDirectoryPeople(
-                query=query,
-                readMask='names,emailAddresses,organizations,phoneNumbers',
-                sources=['DIRECTORY_SOURCE_TYPE_DOMAIN_CONTACT', 'DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE'],
-                pageSize=max_results
-            ).execute()
-            
-            people = response.get('people', [])
-            
-            
-            if not people:
-                return []
-            
-            # Format the results
-            directory_results = []
-            for person in people:
-                contact = self._format_directory_person(person)
-                directory_results.append(contact)
-            
-            return directory_results
-            
+            people = self._paged(
+                lambda page_token: self.service.people().searchDirectoryPeople(
+                    query=query,
+                    readMask='names,emailAddresses,organizations,phoneNumbers',
+                    sources=['DIRECTORY_SOURCE_TYPE_DOMAIN_CONTACT', 'DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE'],
+                    pageSize=min(max_results, 500),
+                    pageToken=page_token
+                ),
+                'people',
+                max_results
+            )
+            return [self._format_directory_person(person) for person in people]
+
         except HttpError as error:
             if error.resp.status == 403:
                 log("Directory search access forbidden. This may not be a Google Workspace account.")
                 return []
-            raise Exception(f"Error searching directory: {error}")
+            raise GoogleContactsError(f"Error searching directory: {error}")
     
     def get_other_contacts(self, max_results: int = 100) -> List[Dict]:
         """Get contacts from the 'Other contacts' section of Google Contacts.
@@ -479,26 +506,19 @@ class GoogleContactsService:
             List of other contact dictionaries
         """
         try:
-            response = self.service.otherContacts().list(
-                readMask='names,emailAddresses,phoneNumbers',
-                pageSize=max_results
-            ).execute()
-            
-            other_contacts = response.get('otherContacts', [])
-            
-            if not other_contacts:
-                return []
-            
-            # Format the results
-            contacts = []
-            for person in other_contacts:
-                contact = self._format_contact(person)
-                contacts.append(contact)
-            
-            return contacts
-            
+            other_contacts = self._paged(
+                lambda page_token: self.service.otherContacts().list(
+                    readMask='names,emailAddresses,phoneNumbers',
+                    pageSize=min(max_results, 1000),
+                    pageToken=page_token
+                ),
+                'otherContacts',
+                max_results
+            )
+            return [self._format_contact(person) for person in other_contacts]
+
         except HttpError as error:
-            raise Exception(f"Error getting other contacts: {error}")
+            raise GoogleContactsError(f"Error getting other contacts: {error}")
     
     def _format_contact(self, person: Dict) -> Dict:
         """Format a Google People API person object into a simplified contact."""

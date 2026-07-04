@@ -52,22 +52,19 @@ class ContactsConfig(BaseModel):
     )
 
 def load_config() -> ContactsConfig:
-    """Load configuration from environment variables and defaults."""
+    """Load configuration from environment variables and defaults.
+
+    Pure — no filesystem side effects; the token directory is created (0700)
+    when credentials are saved.
+    """
     # Default credentials paths to check
     default_paths = [
         Path.home() / ".config" / "google" / "credentials.json",
         Path.home() / "google_credentials.json",
-        Path(__file__).parent / "credentials.json"
     ]
-    
-    # Create token directory if it doesn't exist (restrict to current user)
+
     token_dir = Path.home() / ".config" / "google-contacts-mcp"
-    token_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(token_dir, 0o700)
-    except OSError:
-        pass
-    
+
     return ContactsConfig(
         google_client_id=os.environ.get("GOOGLE_CLIENT_ID"),
         google_client_secret=os.environ.get("GOOGLE_CLIENT_SECRET"),

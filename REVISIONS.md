@@ -2,6 +2,41 @@
 
 This document details the modifications applied to the `rayanzaki/mcp-google-contacts-server` repository to enable successful installation and operation as a Python package.
 
+## Correctness + robustness pass — trevore (2026-07-03)
+
+Full-project code review fixes:
+
+- **Blocking event loop fixed:** MCP tools are now sync `def` (FastMCP runs
+  them in a worker thread); previously they were `async def` calling the
+  blocking Google client, stalling all concurrent HTTP requests.
+- **Pagination:** `list_contacts`, `get_other_contacts` and both directory
+  calls now follow `nextPageToken` (accounts with >100 contacts were silently
+  truncated everywhere, including search and get-by-email). Client-side search
+  scans the full list (capped at `FETCH_CAP` = 10000).
+- **Auth hardening:**
+  - Cached `token.json` is discarded when its scopes no longer cover
+    `config.scopes` (scope additions previously 403'd until the file was
+    hand-deleted).
+  - `GOOGLE_REFRESH_TOKEN` env creds actually work now — refresh triggers on
+    `not valid and refresh_token`, not only `expired` (env-minted creds were
+    falling through to the interactive flow).
+  - `MCP_NONINTERACTIVE=1` (set in the Dockerfile) makes auth fail fast with a
+    clear error instead of hanging in `run_local_server()` in a container.
+  - Failed refresh falls back to the interactive flow when allowed.
+- **Bug fixes:** removed the invalid `people().people().get()` chain in the
+  directory path of `get_contact`; `update_contact` now preserves additional
+  emails/phones (replaced only the primary; previously wiped all entries);
+  contacts without names are no longer dropped from listings/search;
+  directory/otherContacts errors raise typed `GoogleContactsError`.
+- **Packaging:** deleted the conflicting `setup.py` (broken `main:main` entry
+  point, stale `>=3.6`) and `scripts/fix_layout.sh` (clobbered pyproject.toml
+  during release); `pyproject.toml` is the single metadata source and the PyPI
+  workflow seds its version from the tag (releases were stuck at 0.1.1). Added
+  the missing `__init__.py`.
+- **Misc:** Dockerfile layer order (deps cached separately from code),
+  `load_config()` is side-effect free, dead code in formatters removed,
+  service-layer test suite added (`tests/test_service.py`, mocked API).
+
 ## Fork hardening — trevore (2026-06-20)
 
 Security hardening before exposing this server as a remote Claude connector

@@ -1,6 +1,7 @@
 """Creating and editing contact details, through the MCP tools and a fake People API."""
 import asyncio
 import copy
+from types import SimpleNamespace
 
 import pytest
 from fastmcp import Client, FastMCP
@@ -26,11 +27,25 @@ class FakePeopleApi:
             "contactGroups/a1": "Climbing",
         }
         self.update_mask = None
+        self.other = []
 
     def people(self):
         return self
 
     contactGroups = people
+
+    def connections(self):
+        listing = lambda **_: Call(lambda: {"connections": [copy.deepcopy(self.contact)]})
+        return SimpleNamespace(list=listing)
+
+    def otherContacts(self):
+        def save(resourceName, body):
+            self.contact = {**next(o for o in self.other if o["resourceName"] == resourceName),
+                            "resourceName": "people/c1", "etag": "e1"}
+            return Call(lambda: self.contact)
+
+        listing = lambda **_: Call(lambda: {"otherContacts": copy.deepcopy(self.other)})
+        return SimpleNamespace(list=listing, copyOtherContactToMyContactsGroup=save)
 
     def get(self, resourceName, personFields, sources=None):
         return Call(lambda: copy.deepcopy(self.contact))
@@ -72,7 +87,7 @@ def full_contact():
         "organizations": [{"name": "Example Co", "title": "Baker", "location": "HQ"}],
         "emailAddresses": [{"value": "a@example.com", "type": "home", "metadata": {"primary": True}},
                            {"value": "b@example.com", "type": "work", "formattedType": "Work"}],
-        "phoneNumbers": [{"value": "555-0100", "type": "mobile", "canonicalForm": "+15550100"}],
+        "phoneNumbers": [{"value": "415-555-0100", "type": "mobile", "canonicalForm": "+14155550100"}],
         "addresses": [{"formattedValue": "1 Example St\nSpringfield", "streetAddress": "1 Example St",
                        "city": "Springfield", "type": "home", "formattedType": "Home"},
                       {"formattedValue": "2 Example St", "type": "work"}],
@@ -208,6 +223,59 @@ def test_bad_updates_change_nothing(call, args, message):
     text = call("update_contact", resource_name="people/c1", **args)
     assert text.startswith("Error") and message in text
     assert call.api.contact == full_contact()
+
+
+OTHER = {"resourceName": "otherContacts/c9",
+         "names": [{"displayName": "Carl Sample", "givenName": "Carl", "familyName": "Sample"}],
+         "emailAddresses": [{"value": "carl@example.com"}]}
+
+
+@pytest.mark.parametrize("query, found", [
+    ("carl", "otherContacts/c9"), ("Sample Carl", "otherContacts/c9"),
+    ("CARL@example.com", "otherContacts/c9"),
+    ("b@example.com", "people/c1"), ("alice exa", "people/c1"),
+    ("555-0100", "people/c1"), ("+1 (415) 555 0100", "people/c1"), ("5550100", "people/c1"),
+])
+def test_search_covers_both_lists_and_every_value(call, query, found):
+    call.api.other = [OTHER]
+    text = call("search_contacts", query=query)
+    assert f"ID: {found}" in text and "Found 1 contact(s)" in text
+    assert ("Saved: no" in text) == found.startswith("other")
+
+
+def test_search_without_a_match(call):
+    call.api.other = [OTHER]
+    assert call("search_contacts", query="nobody") == "No contacts found matching 'nobody'."
+    assert "No contacts" in call("search_contacts", query=" ")
+
+
+def test_search_says_when_there_are_more(call):
+    call.api.other = [OTHER]
+    assert "of 2 matches" in call("search_contacts", query="example.com", max_results=1)
+
+
+@pytest.mark.parametrize("args, found", [
+    ({"given_name": "carl", "family_name": "sample"}, "otherContacts/c9"),
+    ({"given_name": "C", "emails": [{"value": "Carl@Example.com"}]}, "otherContacts/c9"),
+    ({"given_name": "A", "phone": "(415) 555 0100"}, "people/c1"),
+])
+def test_create_stops_at_someone_already_there(call, args, found):
+    call.api.other = [OTHER]
+    text = call("create_contact", **args)
+    assert text.startswith("Not created") and f"ID: {found}" in text
+    assert call.api.contact == full_contact()
+    assert "created successfully" in call("create_contact", **args, allow_duplicate=True)
+
+
+def test_other_contact_can_be_read_saved_and_edited(call):
+    call.api.other = [OTHER]
+    for identifier in ("otherContacts/c9", "carl@example.com"):
+        assert "Name: Carl Sample" in call("get_contact", identifier=identifier)
+    assert "not a date" in call("update_contact", resource_name="otherContacts/c9", birthday="x")
+    assert call.api.contact == full_contact()
+    assert call("update_contact", resource_name="otherContacts/c9").startswith("Saved")
+    text = call("update_contact", resource_name="otherContacts/c9", notes="Hi")
+    assert "Notes: Hi" in text and "Email: carl@example.com" in text
 
 
 def test_dates():

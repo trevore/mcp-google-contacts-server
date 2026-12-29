@@ -2,6 +2,18 @@
 
 This document details the modifications applied to the `rayanzaki/mcp-google-contacts-server` repository to enable successful installation and operation as a Python package.
 
+## Search covers "Other contacts" — trevore (2026-12-29)
+
+Google keeps people it collected from email in a separate list, "Other
+contacts". Its website searches both lists, but `search_contacts` read only the
+saved one, so a duplicate was created for someone who was already there.
+
+- `search_contacts` and looking up a contact by email cover both lists, every
+  email and phone of a contact, and phone numbers in any layout.
+- `create_contact` creates nothing when the name, email or phone is already
+  there, unless `allow_duplicate` is set.
+- `update_contact` accepts an "Other contacts" entry and saves it first.
+
 ## All contact fields — trevore (2026-12-29)
 
 - `create_contact` and `update_contact` now cover every text field in Google

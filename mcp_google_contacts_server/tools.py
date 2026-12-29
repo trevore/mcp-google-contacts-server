@@ -11,6 +11,9 @@ import traceback
 from mcp_google_contacts_server.google_contacts_service import GoogleContactsService, GoogleContactsError
 from mcp_google_contacts_server.formatters import format_contact, format_contacts_list, format_directory_people
 from mcp_google_contacts_server.config import config, log
+from mcp_google_contacts_server.fields import (
+    Address, Clearable, CustomField, Entry, Event, Relation
+)
 
 # Global service instance
 contacts_service = None
@@ -85,7 +88,7 @@ def register_tools(mcp: FastMCP) -> None:
 
     @mcp.tool()
     def get_contact(identifier: str) -> str:
-        """Get a contact by resource name or email.
+        """Get a contact with all its details, by resource name or email.
         
         Args:
             identifier: Resource name (people/*) or email address of the contact
@@ -101,57 +104,151 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to get contact - {str(e)}"
 
     @mcp.tool()
-    def create_contact(given_name: str, family_name: Optional[str] = None, 
-                           email: Optional[str] = None, phone: Optional[str] = None) -> str:
+    def create_contact(
+        given_name: str,
+        middle_name: Optional[str] = None,
+        family_name: Optional[str] = None,
+        prefix: Optional[str] = None,
+        suffix: Optional[str] = None,
+        phonetic_given_name: Optional[str] = None,
+        phonetic_middle_name: Optional[str] = None,
+        phonetic_family_name: Optional[str] = None,
+        nickname: Optional[str] = None,
+        company: Optional[str] = None,
+        job_title: Optional[str] = None,
+        department: Optional[str] = None,
+        email: Optional[str] = None,
+        phone: Optional[str] = None,
+        address: Optional[str] = None,
+        emails: Optional[List[Entry]] = None,
+        phones: Optional[List[Entry]] = None,
+        addresses: Optional[List[Address]] = None,
+        websites: Optional[List[Entry]] = None,
+        relations: Optional[List[Relation]] = None,
+        events: Optional[List[Event]] = None,
+        custom_fields: Optional[List[CustomField]] = None,
+        birthday: Optional[str] = None,
+        notes: Optional[str] = None,
+        labels: Optional[List[str]] = None,
+        starred: Optional[bool] = None,
+    ) -> str:
         """Create a new contact.
         
         Args:
-            given_name: First name of the contact
-            family_name: Last name of the contact
-            email: Email address of the contact
-            phone: Phone number of the contact
+            given_name: First name
+            middle_name: Middle name
+            family_name: Last name
+            prefix: Name prefix, e.g. Dr.
+            suffix: Name suffix, e.g. Jr.
+            phonetic_given_name: First name as it sounds
+            phonetic_middle_name: Middle name as it sounds
+            phonetic_family_name: Last name as it sounds
+            nickname: Nickname
+            company: Company or organization
+            job_title: Job title
+            department: Department
+            email: Email address; for several or labelled ones use emails
+            phone: Phone number; for several or labelled ones use phones
+            address: Postal address as one string; for several or labelled ones use addresses
+            emails: Email addresses
+            phones: Phone numbers
+            addresses: Postal addresses
+            websites: Websites
+            relations: Related people
+            events: Dates other than the birthday
+            custom_fields: Custom fields
+            birthday: YYYY-MM-DD, or MM-DD without a year
+            notes: Plain-text notes
+            labels: Names of labels (contact groups); a new name creates that label
+            starred: Whether the contact is starred
         """
+        fields = dict(locals())  # the arguments; must stay the first statement
         service = init_service()
         if not service:
             return SERVICE_UNAVAILABLE
 
         try:
-            contact = service.create_contact(
-                given_name, 
-                family_name, 
-                email, 
-                phone
-            )
+            contact = service.create_contact(**fields)
             return f"Contact created successfully!\n\n{format_contact(contact)}"
         except Exception as e:
             return f"Error: Failed to create contact - {str(e)}"
 
     @mcp.tool()
-    def update_contact(resource_name: str, given_name: Optional[str] = None, 
-                           family_name: Optional[str] = None, email: Optional[str] = None,
-                           phone: Optional[str] = None) -> str:
-        """Update an existing contact.
+    def update_contact(
+        resource_name: str,
+        given_name: Optional[str] = None,
+        middle_name: Optional[str] = None,
+        family_name: Optional[str] = None,
+        prefix: Optional[str] = None,
+        suffix: Optional[str] = None,
+        phonetic_given_name: Optional[str] = None,
+        phonetic_middle_name: Optional[str] = None,
+        phonetic_family_name: Optional[str] = None,
+        nickname: Optional[str] = None,
+        company: Optional[str] = None,
+        job_title: Optional[str] = None,
+        department: Optional[str] = None,
+        email: Optional[str] = None,
+        phone: Optional[str] = None,
+        address: Optional[str] = None,
+        emails: Optional[List[Entry]] = None,
+        phones: Optional[List[Entry]] = None,
+        addresses: Optional[List[Address]] = None,
+        websites: Optional[List[Entry]] = None,
+        relations: Optional[List[Relation]] = None,
+        events: Optional[List[Event]] = None,
+        custom_fields: Optional[List[CustomField]] = None,
+        birthday: Optional[str] = None,
+        notes: Optional[str] = None,
+        labels: Optional[List[str]] = None,
+        starred: Optional[bool] = None,
+        clear: Optional[List[Clearable]] = None,
+    ) -> str:
+        """Update an existing contact. Anything left out stays as it is.
+
+        List fields and notes are replaced as a whole. To add to them or change
+        one entry, read the contact with get_contact first and send every entry
+        that should remain. The result shows the contact before and after.
         
         Args:
             resource_name: Contact resource name (people/*)
-            given_name: Updated first name
-            family_name: Updated last name
-            email: Updated email address
-            phone: Updated phone number
+            given_name: First name
+            middle_name: Middle name
+            family_name: Last name
+            prefix: Name prefix, e.g. Dr.
+            suffix: Name suffix, e.g. Jr.
+            phonetic_given_name: First name as it sounds
+            phonetic_middle_name: Middle name as it sounds
+            phonetic_family_name: Last name as it sounds
+            nickname: Nickname
+            company: Company or organization
+            job_title: Job title
+            department: Department
+            email: Email address; replaces the first one and keeps the others
+            phone: Phone number; replaces the first one and keeps the others
+            address: Postal address as one string; replaces the first one and keeps the others
+            emails: Email addresses; replaces the whole list
+            phones: Phone numbers; replaces the whole list
+            addresses: Postal addresses; replaces the whole list
+            websites: Websites; replaces the whole list
+            relations: Related people; replaces the whole list
+            events: Dates other than the birthday; replaces the whole list
+            custom_fields: Custom fields; replaces the whole list
+            birthday: YYYY-MM-DD, or MM-DD without a year
+            notes: Plain-text notes; replaces the existing notes
+            labels: Names of labels (contact groups); replaces the whole list; a new name creates that label
+            starred: Whether the contact is starred
+            clear: Fields to empty; leaving a field out or blank does not empty it
         """
+        fields = dict(locals())  # the arguments; must stay the first statement
         service = init_service()
         if not service:
             return SERVICE_UNAVAILABLE
 
         try:
-            contact = service.update_contact(
-                resource_name,
-                given_name,
-                family_name,
-                email,
-                phone
-            )
-            return f"Contact updated successfully!\n\n{format_contact(contact)}"
+            contact = service.update_contact(**fields)
+            return (f"Contact updated successfully!\n\n{format_contact(contact)}"
+                    f"\n\nBefore this update:\n{format_contact(contact['previous'])}")
         except Exception as e:
             return f"Error: Failed to update contact - {str(e)}"
 

@@ -10,6 +10,7 @@ from google.auth.transport.requests import Request
 from googleapiclient.errors import HttpError
 
 from mcp_google_contacts_server.config import config, log
+from mcp_google_contacts_server.fields import build_changes, describe
 
 class GoogleContactsError(Exception):
     """Exception raised for errors in the Google Contacts service."""
@@ -20,6 +21,14 @@ class GoogleContactsService:
 
     # Upper bound on contacts fetched for client-side filtering/search.
     FETCH_CAP = 10000
+
+    # Everything the tools can show or edit on a single contact. Listings read
+    # only the name, email and phone.
+    CONTACT_FIELDS = ('names,nicknames,organizations,emailAddresses,phoneNumbers,addresses,'
+                      'urls,relations,events,userDefined,birthdays,biographies,memberships')
+
+    MY_CONTACTS = 'contactGroups/myContacts'
+    STARRED = 'contactGroups/starred'
 
     def _paged(self, make_request, item_key: str, max_results: int) -> List[Dict]:
         """Collect up to max_results items across all response pages.
@@ -252,14 +261,11 @@ class GoogleContactsService:
         except HttpError as error:
             raise GoogleContactsError(f"Error listing contacts: {error}")
     
-    def get_contact(self, identifier: str, include_email: bool = True, 
-                   use_directory_api: bool = False) -> Dict[str, Any]:
-        """Get a contact by resource name or email.
+    def get_contact(self, identifier: str) -> Dict[str, Any]:
+        """Get a contact with all its details, by resource name or email.
         
         Args:
             identifier: Resource name (people/*) or email address
-            include_email: Whether to include email addresses
-            use_directory_api: Whether to try the directory API as well
             
         Returns:
             Contact dictionary
@@ -268,144 +274,159 @@ class GoogleContactsService:
             GoogleContactsError: If contact cannot be found or API request fails
         """
         try:
-            if identifier.startswith('people/'):
-                # Determine which API to use based on parameters
-                if use_directory_api:
-                    # Directory contacts carry organization info
-                    try:
-                        person = self.service.people().get(
-                            resourceName=identifier,
-                            personFields='names,emailAddresses,phoneNumbers,organizations'
-                        ).execute()
-                    except HttpError:
-                        # Fall back to the plain field set if organizations is not readable
-                        person = self.service.people().get(
-                            resourceName=identifier,
-                            personFields='names,emailAddresses,phoneNumbers'
-                        ).execute()
-                else:
-                    # Standard contacts API
-                    person = self.service.people().get(
-                        resourceName=identifier,
-                        personFields='names,emailAddresses,phoneNumbers'
-                    ).execute()
-                
-                return self._format_contact(person)
-            else:
+            if not identifier.startswith('people/'):
                 # Assume it's an email address and search for it
                 contacts = self.list_contacts(max_results=self.FETCH_CAP)
-                for contact in contacts:
-                    if contact.get('email') == identifier:
-                        return contact
-                
-                # If not found in regular contacts, try directory
-                if use_directory_api:
-                    directory_users = self.list_directory_people(query=identifier, max_results=1)
-                    if directory_users:
-                        return directory_users[0]
-                
-                raise GoogleContactsError(f"Contact with email {identifier} not found")
+                match = next((c for c in contacts if c.get('email') == identifier), None)
+                if not match:
+                    raise GoogleContactsError(f"Contact with email {identifier} not found")
+                identifier = match['resourceName']
+
+            person = self.service.people().get(
+                resourceName=identifier,
+                personFields=self.CONTACT_FIELDS
+            ).execute()
+            return self._format_details(person)
         
         except HttpError as error:
             raise GoogleContactsError(f"Error getting contact: {error}")
     
-    def create_contact(self, given_name: str, family_name: Optional[str] = None, 
-                       email: Optional[str] = None, phone: Optional[str] = None) -> Dict:
-        """Create a new contact."""
-        try:
-            contact_body = {
-                'names': [
-                    {
-                        'givenName': given_name,
-                        'familyName': family_name or ''
-                    }
-                ]
-            }
-            
-            if email:
-                contact_body['emailAddresses'] = [{'value': email}]
-            
-            if phone:
-                contact_body['phoneNumbers'] = [{'value': phone}]
-            
-            person = self.service.people().createContact(
-                body=contact_body
-            ).execute()
-            
-            return self._format_contact(person)
-        
-        except HttpError as error:
-            raise GoogleContactsError(f"Error creating contact: {error}")
-    
-    @staticmethod
-    def _slim_entries(entries: List[Dict]) -> List[Dict]:
-        """Strip API metadata from email/phone entries, keeping value and type."""
-        slim = []
-        for entry in entries:
-            if not entry.get('value'):
-                continue
-            slimmed = {'value': entry['value']}
-            if entry.get('type'):
-                slimmed['type'] = entry['type']
-            slim.append(slimmed)
-        return slim
+    def create_contact(self, **fields: Any) -> Dict:
+        """Create a new contact.
 
-    def update_contact(self, resource_name: str, given_name: Optional[str] = None,
-                      family_name: Optional[str] = None, email: Optional[str] = None,
-                      phone: Optional[str] = None) -> Dict:
-        """Update an existing contact.
-
-        email/phone replace the contact's primary entry; any additional
-        emails/phones on the contact are preserved.
+        Args:
+            fields: See fields.build_changes, plus labels and starred
         """
         try:
-            # Get the etag for the contact first
+            body = self._changes(fields, {})
+            person = self.service.people().createContact(
+                personFields=self.CONTACT_FIELDS,
+                body=body
+            ).execute()
+            return self._format_details(person)
+        
+        except ValueError as error:
+            raise GoogleContactsError(str(error))
+        except HttpError as error:
+            raise GoogleContactsError(f"Error creating contact: {error}")
+
+    def update_contact(self, resource_name: str, **fields: Any) -> Dict:
+        """Update an existing contact. Only the fields given are changed.
+
+        Args:
+            resource_name: Contact resource name (people/*)
+            fields: See fields.build_changes, plus labels and starred
+
+        Returns:
+            The updated contact, with the contact as it was under 'previous'
+        """
+        try:
+            # Only the saved contact, not the person's own Google profile, whose
+            # details would otherwise be copied into the contact
             person = self.service.people().get(
                 resourceName=resource_name,
-                personFields='names,emailAddresses,phoneNumbers'
+                personFields=self.CONTACT_FIELDS + ',metadata',
+                sources=['READ_SOURCE_TYPE_CONTACT']
             ).execute()
-            
-            etag = person.get('etag')
-            
-            # Prepare update masks and body
-            update_person = {'etag': etag, 'resourceName': resource_name}
-            update_fields = []
-            
-            # Update name if provided
-            if given_name or family_name:
-                current_name = person.get('names', [{}])[0]
-                update_person['names'] = [{
-                    'givenName': given_name if given_name is not None else current_name.get('givenName', ''),
-                    'familyName': family_name if family_name is not None else current_name.get('familyName', '')
-                }]
-                update_fields.append('names')
-            
-            # Update primary email if provided, preserving additional entries
-            if email:
-                rest = self._slim_entries(person.get('emailAddresses', [])[1:])
-                update_person['emailAddresses'] = [{'value': email}] + rest
-                update_fields.append('emailAddresses')
 
-            # Update primary phone if provided, preserving additional entries
-            if phone:
-                rest = self._slim_entries(person.get('phoneNumbers', [])[1:])
-                update_person['phoneNumbers'] = [{'value': phone}] + rest
-                update_fields.append('phoneNumbers')
-            
-            # Execute update
-            if update_fields:
-                updated_person = self.service.people().updateContact(
-                    resourceName=resource_name,
-                    updatePersonFields=','.join(update_fields),
-                    body=update_person
-                ).execute()
-                
-                return self._format_contact(updated_person)
-            else:
-                return self._format_contact(person)
+            changes = self._changes(fields, person)
+            if not changes:
+                raise GoogleContactsError("Nothing to update: no fields were given")
+
+            previous = self._format_details(person)
+            # The etag makes Google refuse the update if the contact changed meanwhile
+            updated = self.service.people().updateContact(
+                resourceName=resource_name,
+                updatePersonFields=','.join(changes),
+                personFields=self.CONTACT_FIELDS,
+                body={
+                    'resourceName': resource_name,
+                    'etag': person.get('etag'),
+                    'metadata': {'sources': person.get('metadata', {}).get('sources', [])},
+                    **changes
+                }
+            ).execute()
+            return {**self._format_details(updated), 'previous': previous}
         
+        except ValueError as error:
+            raise GoogleContactsError(str(error))
         except HttpError as error:
             raise GoogleContactsError(f"Error updating contact: {error}")
+
+    def _changes(self, fields: Dict[str, Any], person: Dict) -> Dict[str, List[Dict]]:
+        """People API fields to write, including memberships."""
+        changes = build_changes(fields, person)
+        labels = fields.get('labels') or None
+        if 'labels' in (fields.get('clear') or []):
+            labels = []
+        memberships = self._memberships(labels, fields.get('starred'), person)
+        if memberships is not None:
+            changes['memberships'] = [
+                {'contactGroupMembership': {'contactGroupResourceName': group}}
+                for group in memberships
+            ]
+        return changes
+
+    @staticmethod
+    def _group_names(person: Dict) -> List[str]:
+        """Resource names of the contact groups the person is in."""
+        return [m['contactGroupMembership']['contactGroupResourceName']
+                for m in person.get('memberships', []) if m.get('contactGroupMembership')]
+
+    def _labels(self) -> Dict[str, str]:
+        """Map the user's own labels, by resource name, to their names."""
+        groups = self._paged(
+            lambda page_token: self.service.contactGroups().list(
+                pageSize=1000, groupFields='name,groupType', pageToken=page_token
+            ),
+            'contactGroups',
+            self.FETCH_CAP
+        )
+        return {g['resourceName']: g['name'] for g in groups
+                if g.get('groupType') == 'USER_CONTACT_GROUP'}
+
+    def _memberships(self, labels: Optional[List[str]], starred: Optional[bool],
+                     person: Dict) -> Optional[List[str]]:
+        """The groups the contact should be in, or None to leave them alone.
+
+        Labels are the user's own groups; a label that does not exist yet is
+        created. My Contacts and other system groups are kept as they are.
+        """
+        if labels is None and starred is None:
+            return None
+        groups = self._group_names(person) or [self.MY_CONTACTS]
+
+        if labels is not None:
+            existing = self._labels()
+            by_name = {name.casefold(): group for group, name in existing.items()}
+            groups = [group for group in groups if group not in existing]
+            for label in labels:
+                label = label.strip()
+                if not label:
+                    raise ValueError("a label cannot be blank")
+                if label.casefold() not in by_name:
+                    created = self.service.contactGroups().create(
+                        body={'contactGroup': {'name': label}}
+                    ).execute()
+                    by_name[label.casefold()] = created['resourceName']
+                groups.append(by_name[label.casefold()])
+
+        if starred is not None:
+            groups = [group for group in groups if group != self.STARRED]
+            if starred:
+                groups.append(self.STARRED)
+        return list(dict.fromkeys(groups))
+
+    def _format_details(self, person: Dict) -> Dict[str, Any]:
+        """Format a person with every detail, on top of the listing's fields."""
+        contact = {**self._format_contact(person), **describe(person)}
+        groups = self._group_names(person)
+        if self.STARRED in groups:
+            contact['starred'] = True
+        if set(groups) - {self.MY_CONTACTS, self.STARRED}:
+            names = self._labels()
+            contact['labels'] = [names[group] for group in groups if group in names]
+        return contact
     
     def delete_contact(self, resource_name: str) -> Dict:
         """Delete a contact by resource name."""

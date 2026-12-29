@@ -93,22 +93,18 @@ class TestListContacts:
 
 
 class TestGetContact:
-    def test_directory_path_uses_single_people_get(self):
-        api = MagicMock()
-        api.people.return_value.get.return_value.execute.return_value = person("Alice")
-        contact = make_service(api).get_contact("people/abc", use_directory_api=True)
-        assert contact["displayName"] == "Alice"
-        _, kwargs = api.people.return_value.get.call_args
-        assert "organizations" in kwargs["personFields"]
-
     def test_lookup_by_email(self):
         api = MagicMock()
         pages = [[person("Alice", email="alice@x.com")]]
         api.people.return_value.connections.return_value.list.side_effect = paged_list_mock(
             pages, "connections"
         )
+        full = {**person("Alice", email="alice@x.com"), "biographies": [{"value": "Hi"}]}
+        api.people.return_value.get.return_value.execute.return_value = full
         contact = make_service(api).get_contact("alice@x.com")
         assert contact["displayName"] == "Alice"
+        assert contact["notes"] == "Hi"
+        assert api.people.return_value.get.call_args.kwargs["resourceName"] == "people/x"
 
 
 class TestUpdateContact:

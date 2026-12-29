@@ -1,0 +1,217 @@
+"""Creating and editing contact details, through the MCP tools and a fake People API."""
+import asyncio
+import copy
+
+import pytest
+from fastmcp import Client, FastMCP
+
+from mcp_google_contacts_server import tools
+from mcp_google_contacts_server.fields import format_date, parse_date
+from mcp_google_contacts_server.google_contacts_service import GoogleContactsService
+
+
+class Call:
+    def __init__(self, fn):
+        self.execute = fn
+
+
+class FakePeopleApi:
+    """One contact that behaves like Google's: a sent field is replaced whole."""
+
+    def __init__(self, contact=None):
+        self.contact = contact
+        self.groups = {
+            "contactGroups/myContacts": "myContacts",
+            "contactGroups/starred": "starred",
+            "contactGroups/a1": "Climbing",
+        }
+        self.update_mask = None
+
+    def people(self):
+        return self
+
+    contactGroups = people
+
+    def get(self, resourceName, personFields, sources=None):
+        return Call(lambda: copy.deepcopy(self.contact))
+
+    def createContact(self, body, personFields):
+        self.contact = {"resourceName": "people/c1", "etag": "e1", **copy.deepcopy(body)}
+        return self.get("people/c1", personFields)
+
+    def updateContact(self, resourceName, updatePersonFields, personFields, body):
+        assert body["etag"] == self.contact["etag"]
+        self.update_mask = updatePersonFields.split(",")
+        assert set(body) - {"resourceName", "etag", "metadata"} == set(self.update_mask)
+        for field in self.update_mask:
+            self.contact[field] = copy.deepcopy(body[field])
+        return self.get(resourceName, personFields)
+
+    def list(self, pageSize, groupFields, pageToken=None):
+        return Call(lambda: {"contactGroups": [
+            {"resourceName": r, "name": n,
+             "groupType": "USER_CONTACT_GROUP" if r[14:] not in ("myContacts", "starred")
+             else "SYSTEM_CONTACT_GROUP"}
+            for r, n in self.groups.items()]})
+
+    def create(self, body):
+        name = body["contactGroup"]["name"]
+        self.groups[f"contactGroups/{name}"] = name
+        return Call(lambda: {"resourceName": f"contactGroups/{name}", "name": name})
+
+
+def full_contact():
+    def group(name):
+        return {"contactGroupMembership": {"contactGroupResourceName": f"contactGroups/{name}"}}
+
+    return {
+        "resourceName": "people/c1",
+        "etag": "e1",
+        "names": [{"givenName": "Alice", "middleName": "Q", "familyName": "Example",
+                   "honorificPrefix": "Dr.", "displayName": "Dr. Alice Q Example"}],
+        "organizations": [{"name": "Example Co", "title": "Baker", "location": "HQ"}],
+        "emailAddresses": [{"value": "a@example.com", "type": "home", "metadata": {"primary": True}},
+                           {"value": "b@example.com", "type": "work", "formattedType": "Work"}],
+        "phoneNumbers": [{"value": "555-0100", "type": "mobile", "canonicalForm": "+15550100"}],
+        "addresses": [{"formattedValue": "1 Example St\nSpringfield", "streetAddress": "1 Example St",
+                       "city": "Springfield", "type": "home", "formattedType": "Home"},
+                      {"formattedValue": "2 Example St", "type": "work"}],
+        "birthdays": [{"date": {"month": 2, "day": 29}}],
+        "biographies": [{"value": "Likes bread"}],
+        "memberships": [group("myContacts"), group("a1")],
+    }
+
+
+@pytest.fixture
+def call(monkeypatch):
+    """Call a tool against a fake API holding full_contact()."""
+    api = FakePeopleApi(full_contact())
+    service = GoogleContactsService.__new__(GoogleContactsService)
+    service.service = api
+    monkeypatch.setattr(tools, "contacts_service", service)
+    mcp = FastMCP("test")
+    tools.register_tools(mcp)
+
+    def run(tool, **args):
+        async def go():
+            async with Client(mcp) as client:
+                return (await client.call_tool(tool, args)).content[0].text
+        return asyncio.run(go())
+
+    run.api = api
+    return run
+
+
+def update(call, **args):
+    text = call("update_contact", resource_name="people/c1", **args)
+    assert text.startswith("Contact updated"), text
+    return text
+
+
+def test_create_with_everything(call):
+    text = call(
+        "create_contact", given_name="Bo", middle_name="M", family_name="Test", prefix="Dr.",
+        suffix="Jr.", phonetic_given_name="Boh", nickname="B", company="Co", job_title="Cook",
+        department="Kitchen", emails=[{"value": "bo@example.com", "type": "work"}],
+        phone="555-0101", addresses=[{"street": "3 Example St", "city": "Springfield"}],
+        websites=[{"value": "https://example.com"}], relations=[{"person": "Al", "type": "friend"}],
+        events=[{"date": "2020-06-01", "type": "anniversary"}],
+        custom_fields=[{"key": "Shoe size", "value": "42"}], birthday="1990-05-17",
+        notes="Hi", labels=["climbing", "New"], starred=True)
+    for line in ("Prefix: Dr.", "First name: Bo", "Middle name: M", "Last name: Test",
+                 "Suffix: Jr.", "Phonetic first name: Boh", "Nickname: B", "Company: Co",
+                 "Job title: Cook", "Department: Kitchen", "Birthday: 1990-05-17",
+                 "Email: bo@example.com (work)", "Phone: 555-0101",
+                 "Address: 3 Example St, Springfield", "Website: https://example.com",
+                 "Relation: Al (friend)", "Event: 2020-06-01 (anniversary)",
+                 "Custom field: Shoe size = 42", "Labels: Climbing, New", "Starred: yes",
+                 "Notes: Hi", "ID: people/c1"):
+        assert line in text.splitlines(), text
+    groups = GoogleContactsService._group_names(call.api.contact)
+    assert "contactGroups/myContacts" in groups
+
+
+def test_create_sends_only_what_is_given(call):
+    call("create_contact", given_name="Bo", family_name="")
+    assert set(call.api.contact) == {"resourceName", "etag", "names"}
+
+
+@pytest.mark.parametrize("args, field", [
+    ({"address": "New"}, "addresses"),
+    ({"notes": "New"}, "biographies"),
+    ({"birthday": "1990-01-02"}, "birthdays"),
+    ({"job_title": "Chef"}, "organizations"),
+    ({"middle_name": "Z"}, "names"),
+    ({"starred": True}, "memberships"),
+    ({"clear": ["phones"]}, "phoneNumbers"),
+])
+def test_update_leaves_every_other_field_alone(call, args, field):
+    before = full_contact()
+    text = update(call, **args)
+    assert call.api.update_mask == [field]
+    assert {k: v for k, v in call.api.contact.items() if k != field} == {
+        k: v for k, v in before.items() if k != field}
+    assert "Before this update:" in text
+
+
+def test_partial_edits_keep_the_rest_of_the_field(call):
+    update(call, family_name="New", job_title="Chef", email="new@example.com", address="New")
+    contact = call.api.contact
+    assert contact["names"] == [{"givenName": "Alice", "middleName": "Q", "familyName": "New",
+                                 "honorificPrefix": "Dr."}]
+    assert contact["organizations"] == [{"name": "Example Co", "title": "Chef", "location": "HQ"}]
+    assert contact["emailAddresses"] == [{"value": "new@example.com", "type": "home"},
+                                         {"value": "b@example.com", "type": "work"}]
+    assert contact["addresses"] == [{"formattedValue": "New", "type": "home"},
+                                    {"formattedValue": "2 Example St", "type": "work"}]
+
+
+def test_address_sent_back_as_shown_keeps_its_parts(call):
+    assert "Address: 1 Example St, Springfield (home)" in call("get_contact", identifier="people/c1")
+    update(call, addresses=[{"value": "1 Example St, Springfield", "type": "home"}, {"value": "Third"}])
+    assert call.api.contact["addresses"] == [
+        {"formattedValue": "1 Example St\nSpringfield", "streetAddress": "1 Example St",
+         "city": "Springfield", "type": "home"},
+        {"formattedValue": "Third"}]
+
+
+def test_labels_and_star(call):
+    groups = GoogleContactsService._group_names
+    update(call, starred=True)
+    assert groups(call.api.contact) == [
+        "contactGroups/myContacts", "contactGroups/a1", "contactGroups/starred"]
+    update(call, labels=["New"])
+    assert groups(call.api.contact) == [
+        "contactGroups/myContacts", "contactGroups/starred", "contactGroups/New"]
+    update(call, clear=["labels"], starred=False)
+    assert groups(call.api.contact) == ["contactGroups/myContacts"]
+
+
+def test_clear(call):
+    update(call, clear=["company", "job_title", "birthday", "notes", "middle_name"])
+    contact = call.api.contact
+    assert contact["organizations"] == [{"location": "HQ"}]
+    assert contact["birthdays"] == contact["biographies"] == []
+    assert "middleName" not in contact["names"][0]
+
+
+@pytest.mark.parametrize("args, message", [
+    ({}, "no fields were given"),
+    ({"notes": "", "phones": []}, "no fields were given"),
+    ({"birthday": "1990-02-30"}, "not a date"),
+    ({"email": "x@example.com", "emails": [{"value": "y@example.com"}]}, "not both"),
+    ({"notes": "x", "clear": ["notes"]}, "set and clear"),
+    ({"address": "x", "clear": ["addresses"]}, "clear addresses"),
+    ({"addresses": [{"type": "home"}]}, "at least one part"),
+])
+def test_bad_updates_change_nothing(call, args, message):
+    text = call("update_contact", resource_name="people/c1", **args)
+    assert text.startswith("Error") and message in text
+    assert call.api.contact == full_contact()
+
+
+def test_dates():
+    for text in ("1990-05-17", "02-29"):
+        assert format_date(parse_date(text)) == text
+    assert parse_date("--05-17") == {"month": 5, "day": 17}
+    assert format_date({"year": 1990}) == "1990"

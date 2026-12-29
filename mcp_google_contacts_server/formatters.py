@@ -1,5 +1,33 @@
 from typing import Dict, List, Optional, Any, Union
 
+# (label, key) of single-value details, in display order
+DETAILS = [
+    ("Prefix", "prefix"),
+    ("First name", "given_name"),
+    ("Middle name", "middle_name"),
+    ("Last name", "family_name"),
+    ("Suffix", "suffix"),
+    ("Phonetic first name", "phonetic_given_name"),
+    ("Phonetic middle name", "phonetic_middle_name"),
+    ("Phonetic last name", "phonetic_family_name"),
+    ("Nickname", "nickname"),
+    ("Company", "company"),
+    ("Job title", "job_title"),
+    ("Department", "department"),
+    ("Birthday", "birthday"),
+]
+
+# (label, key of the list, key of the single value in listings)
+LISTS = [
+    ("Email", "emails", "email"),
+    ("Phone", "phones", "phone"),
+    ("Address", "addresses", None),
+    ("Website", "websites", None),
+    ("Relation", "relations", None),
+    ("Event", "events", None),
+    ("Custom field", "custom_fields", None),
+]
+
 def format_contact(contact: Dict[str, Any]) -> str:
     """Format a contact dictionary into a readable string.
     
@@ -28,17 +56,28 @@ def format_contact(contact: Dict[str, Any]) -> str:
         if name_parts:
             parts.append(f"Name: {' '.join(name_parts)}")
         
-    if contact.get("email"):
-        parts.append(f"Email: {contact['email']}")
-        
-    if contact.get("phone"):
-        parts.append(f"Phone: {contact['phone']}")
-    
-    if contact.get("department"):
-        parts.append(f"Department: {contact['department']}")
-        
-    if contact.get("jobTitle"):
-        parts.append(f"Title: {contact['jobTitle']}")
+    for label, key in DETAILS:
+        if contact.get(key):
+            parts.append(f"{label}: {contact[key]}")
+
+    # Listings carry only the first email and phone
+    for label, key, single in LISTS:
+        entries = contact.get(key) or ([{"value": contact[single]}] if contact.get(single) else [])
+        for entry in entries:
+            text = entry.get("value") or entry.get("person") or entry.get("date")
+            note = entry.get("type")
+            if entry.get("key"):
+                text = f"{entry['key']} = {text}"
+            parts.append(f"{label}: {text} ({note})" if note else f"{label}: {text}")
+
+    if contact.get("labels"):
+        parts.append(f"Labels: {', '.join(contact['labels'])}")
+
+    if contact.get("starred"):
+        parts.append("Starred: yes")
+
+    if contact.get("notes"):
+        parts.append(f"Notes: {contact['notes']}")
         
     if contact.get("resourceName"):
         parts.append(f"ID: {contact['resourceName']}")

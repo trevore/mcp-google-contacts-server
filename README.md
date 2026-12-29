@@ -199,9 +199,7 @@ Creates a new contact in your Google Contacts.
 
 **Parameters:**
 - `given_name`: First name of the contact
-- `family_name` (optional): Last name of the contact
-- `email` (optional): Email address of the contact
-- `phone` (optional): Phone number of the contact
+- Any of the [contact fields](#contact-fields) below
 
 **Example:**
 ```python
@@ -213,15 +211,33 @@ Updates an existing contact with new information.
 
 **Parameters:**
 - `resource_name`: Contact resource name (people/*)
-- `given_name` (optional): Updated first name
-- `family_name` (optional): Updated last name
-- `email` (optional): Updated email address
-- `phone` (optional): Updated phone number
+- Any of the [contact fields](#contact-fields) below. Fields that are left out stay as they are.
+- `clear` (optional): Names of fields to empty, e.g. `["birthday", "websites"]`. Blank values are ignored, so this is the only way to remove something.
+
+`email`, `phone` and `address` replace the first entry and keep the others. List fields and `notes` are replaced as a whole. The result shows the contact before and after the update.
 
 **Example:**
 ```python
 update_contact(resource_name="people/c12345678901234567", email="new.email@example.com")
 ```
+
+#### Contact fields
+
+| Fields | Format |
+|--------|--------|
+| `given_name`, `middle_name`, `family_name`, `prefix`, `suffix`, `phonetic_given_name`, `phonetic_middle_name`, `phonetic_family_name`, `nickname` | text |
+| `company`, `job_title`, `department`, `notes` | text |
+| `email`, `phone`, `address` | text, for a single entry |
+| `emails`, `phones`, `websites` | list of `{value, type}` |
+| `addresses` | list of `{value, type}`, or separate parts instead of `value`: `street`, `extended`, `city`, `region`, `postal_code`, `country`, `country_code`, `po_box` |
+| `relations` | list of `{person, type}` |
+| `events` | list of `{date, type}` |
+| `custom_fields` | list of `{key, value}` |
+| `birthday` | `YYYY-MM-DD`, or `MM-DD` without a year |
+| `labels` | list of label names; new labels are created |
+| `starred` | true or false |
+
+Not covered: the contact's photo, and "File as", which the People API cannot write.
 
 #### 🗑️ `delete_contact`
 Deletes a contact from your Google Contacts.

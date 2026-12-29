@@ -2,6 +2,22 @@
 
 This document details the modifications applied to the `rayanzaki/mcp-google-contacts-server` repository to enable successful installation and operation as a Python package.
 
+## All contact fields — trevore (2026-12-29)
+
+- `create_contact` and `update_contact` now cover every text field in Google
+  Contacts (see "Contact fields" in the README) instead of only name, email and
+  phone, and `get_contact` shows them all. Lists and search still show name,
+  email and phone. No new Google scope.
+- `update_contact` changes only what it is given, empties fields only through
+  `clear`, and returns the contact before and after.
+- **Bug fixes:** changing a first or last name no longer drops the middle name,
+  prefix, suffix or phonetic names; replacing the primary email or phone keeps
+  its label; an update no longer copies details from the person's own Google
+  profile into the contact.
+- Removed the unused `include_email` and `use_directory_api` options of
+  `GoogleContactsService.get_contact`; no tool passed them.
+- Not covered: contact photos, and "File as" (the People API cannot write it).
+
 ## Correctness + robustness pass — trevore (2026-07-03)
 
 Full-project code review fixes:

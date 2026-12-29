@@ -91,7 +91,7 @@ def register_tools(mcp: FastMCP) -> None:
         """Get a contact with all its details, by resource name or email.
         
         Args:
-            identifier: Resource name (people/*) or email address of the contact
+            identifier: Resource name (people/* or otherContacts/*) or email address
         """
         service = init_service()
         if not service:
@@ -131,8 +131,12 @@ def register_tools(mcp: FastMCP) -> None:
         notes: Optional[str] = None,
         labels: Optional[List[str]] = None,
         starred: Optional[bool] = None,
+        allow_duplicate: bool = False,
     ) -> str:
         """Create a new contact.
+
+        If someone with the same name, email or phone number is already there,
+        nothing is created and the existing entries are returned instead.
         
         Args:
             given_name: First name
@@ -161,13 +165,21 @@ def register_tools(mcp: FastMCP) -> None:
             notes: Plain-text notes
             labels: Names of labels (contact groups); a new name creates that label
             starred: Whether the contact is starred
+            allow_duplicate: Create it even so, because it is a different person
         """
         fields = dict(locals())  # the arguments; must stay the first statement
+        del fields['allow_duplicate']
         service = init_service()
         if not service:
             return SERVICE_UNAVAILABLE
 
         try:
+            same = [] if allow_duplicate else service.find_same(fields)
+            if same:
+                return ("Not created: this person seems to be there already.\n\n"
+                        f"{format_contacts_list(same)}\n\n"
+                        "Add the details with update_contact on that ID (this also saves an "
+                        "\"Other contacts\" entry), or set allow_duplicate if it is someone else.")
             contact = service.create_contact(**fields)
             return f"Contact created successfully!\n\n{format_contact(contact)}"
         except Exception as e:
@@ -209,9 +221,11 @@ def register_tools(mcp: FastMCP) -> None:
         List fields and notes are replaced as a whole. To add to them or change
         one entry, read the contact with get_contact first and send every entry
         that should remain. The result shows the contact before and after.
+        An "Other contacts" entry is saved to the contacts first; give only its
+        ID to do just that.
         
         Args:
-            resource_name: Contact resource name (people/*)
+            resource_name: Contact resource name (people/* or otherContacts/*)
             given_name: First name
             middle_name: Middle name
             family_name: Last name
@@ -247,6 +261,8 @@ def register_tools(mcp: FastMCP) -> None:
 
         try:
             contact = service.update_contact(**fields)
+            if 'previous' not in contact:
+                return f"Saved to your contacts.\n\n{format_contact(contact)}"
             return (f"Contact updated successfully!\n\n{format_contact(contact)}"
                     f"\n\nBefore this update:\n{format_contact(contact['previous'])}")
         except Exception as e:
@@ -275,6 +291,9 @@ def register_tools(mcp: FastMCP) -> None:
     @mcp.tool()
     def search_contacts(query: str, max_results: int = 10) -> str:
         """Search contacts by name, email, or phone number.
+
+        Covers saved contacts and "Other contacts" (people Google collected from
+        email who are not saved), like the search on the Google Contacts website.
         
         Args:
             query: Search term to find in contacts
@@ -285,28 +304,14 @@ def register_tools(mcp: FastMCP) -> None:
             return SERVICE_UNAVAILABLE
 
         try:
-            # Fetch the full contact list (paginated, capped) and filter
-            # locally across name, email and phone
-            all_contacts = service.list_contacts(max_results=service.FETCH_CAP)
-            
-            query = query.lower()
-            matches = []
-            
-            for contact in all_contacts:
-                if (query in (contact.get('displayName') or '').lower() or
-                    query in (contact.get('givenName') or '').lower() or
-                    query in (contact.get('familyName') or '').lower() or
-                    query in (contact.get('email') or '').lower() or
-                    query in (contact.get('phone') or '').lower()):
-                    matches.append(contact)
-                    
-                if len(matches) >= max_results:
-                    break
-                    
+            matches = service.search_contacts(query)
             if not matches:
                 return f"No contacts found matching '{query}'."
-                
-            return f"Search results for '{query}':\n\n{format_contacts_list(matches)}"
+
+            text = f"Search results for '{query}':\n\n{format_contacts_list(matches[:max_results])}"
+            if len(matches) > max_results:
+                text += f" of {len(matches)} matches; raise max_results to see the rest"
+            return text
         except Exception as e:
             return f"Error: Failed to search contacts - {str(e)}"
 

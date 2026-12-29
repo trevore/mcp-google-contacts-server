@@ -17,15 +17,15 @@ DETAILS = [
     ("Birthday", "birthday"),
 ]
 
-# (label, key of the list, key of the single value in listings)
+# (label, key) of lists, in display order
 LISTS = [
-    ("Email", "emails", "email"),
-    ("Phone", "phones", "phone"),
-    ("Address", "addresses", None),
-    ("Website", "websites", None),
-    ("Relation", "relations", None),
-    ("Event", "events", None),
-    ("Custom field", "custom_fields", None),
+    ("Email", "emails"),
+    ("Phone", "phones"),
+    ("Address", "addresses"),
+    ("Website", "websites"),
+    ("Relation", "relations"),
+    ("Event", "events"),
+    ("Custom field", "custom_fields"),
 ]
 
 def format_contact(contact: Dict[str, Any]) -> str:
@@ -60,10 +60,8 @@ def format_contact(contact: Dict[str, Any]) -> str:
         if contact.get(key):
             parts.append(f"{label}: {contact[key]}")
 
-    # Listings carry only the first email and phone
-    for label, key, single in LISTS:
-        entries = contact.get(key) or ([{"value": contact[single]}] if contact.get(single) else [])
-        for entry in entries:
+    for label, key in LISTS:
+        for entry in contact.get(key) or []:
             text = entry.get("value") or entry.get("person") or entry.get("date")
             note = entry.get("type")
             if entry.get("key"):
@@ -81,6 +79,8 @@ def format_contact(contact: Dict[str, Any]) -> str:
         
     if contact.get("resourceName"):
         parts.append(f"ID: {contact['resourceName']}")
+        if contact["resourceName"].startswith("otherContacts/"):
+            parts.append("Saved: no, only in Other contacts")
         
     return "\n".join(parts) if parts else "Contact has no details"
 

@@ -1,6 +1,7 @@
 import json
 import os
-from typing import Dict, List, Optional, Union, Any
+import re
+from typing import Dict, Iterator, List, Optional, Union, Any
 from pathlib import Path
 
 from google.oauth2.credentials import Credentials
@@ -265,7 +266,7 @@ class GoogleContactsService:
         """Get a contact with all its details, by resource name or email.
         
         Args:
-            identifier: Resource name (people/*) or email address
+            identifier: Resource name (people/* or otherContacts/*) or email address
             
         Returns:
             Contact dictionary
@@ -275,11 +276,17 @@ class GoogleContactsService:
         """
         try:
             if not identifier.startswith('people/'):
-                # Assume it's an email address and search for it
-                contacts = self.list_contacts(max_results=self.FETCH_CAP)
-                match = next((c for c in contacts if c.get('email') == identifier), None)
+                # An email address, or an entry of 'Other contacts', which
+                # Google offers no way to read one by one
+                match = next(
+                    (c for c in self._everyone() if c['resourceName'] == identifier
+                     or identifier.casefold() in (e['value'].casefold() for e in c['emails'])),
+                    None
+                )
                 if not match:
-                    raise GoogleContactsError(f"Contact with email {identifier} not found")
+                    raise GoogleContactsError(f"No contact found for {identifier}")
+                if self.is_other(match):
+                    return match
                 identifier = match['resourceName']
 
             person = self.service.people().get(
@@ -313,14 +320,25 @@ class GoogleContactsService:
     def update_contact(self, resource_name: str, **fields: Any) -> Dict:
         """Update an existing contact. Only the fields given are changed.
 
+        An entry of 'Other contacts' cannot be edited in place, so it is saved
+        to My Contacts first; without any fields, that is all that happens.
+
         Args:
-            resource_name: Contact resource name (people/*)
+            resource_name: Contact resource name (people/* or otherContacts/*)
             fields: See fields.build_changes, plus labels and starred
 
         Returns:
             The updated contact, with the contact as it was under 'previous'
         """
         try:
+            saving = resource_name.startswith('otherContacts/')
+            if saving:
+                build_changes(fields, {})  # reject bad fields before saving anything
+                resource_name = self.service.otherContacts().copyOtherContactToMyContactsGroup(
+                    resourceName=resource_name,
+                    body={'copyMask': 'names,emailAddresses,phoneNumbers'}
+                ).execute()['resourceName']
+
             # Only the saved contact, not the person's own Google profile, whose
             # details would otherwise be copied into the contact
             person = self.service.people().get(
@@ -331,6 +349,8 @@ class GoogleContactsService:
 
             changes = self._changes(fields, person)
             if not changes:
+                if saving:
+                    return self._format_details(person)
                 raise GoogleContactsError("Nothing to update: no fields were given")
 
             previous = self._format_details(person)
@@ -515,6 +535,64 @@ class GoogleContactsService:
                 return []
             raise GoogleContactsError(f"Error searching directory: {error}")
     
+    @staticmethod
+    def is_other(contact: Dict) -> bool:
+        """Whether a formatted contact is an unsaved 'Other contacts' entry."""
+        return (contact.get('resourceName') or '').startswith('otherContacts/')
+
+    def _everyone(self) -> Iterator[Dict]:
+        """All saved contacts, then all of 'Other contacts'.
+
+        Google keeps the people it collected from email in that second list. Its
+        website searches both at once, so anything looking for a person must too.
+        """
+        yield from self.list_contacts(max_results=self.FETCH_CAP)
+        yield from self.get_other_contacts(max_results=self.FETCH_CAP)
+
+    @staticmethod
+    def _phone_key(text: str) -> str:
+        """Digits that identify a phone number, whatever its layout or country prefix."""
+        return re.sub(r'\D', '', text)[-9:]
+
+    def search_contacts(self, query: str) -> List[Dict]:
+        """Find saved and 'Other' contacts by name, email or phone number."""
+        words = query.casefold().split()
+        is_phone = re.fullmatch(r'[\d\s()+./-]+', query) is not None
+        digits = self._phone_key(query) if is_phone else ''
+
+        def matches(contact: Dict) -> bool:
+            phones = [entry['value'] for entry in contact['phones']]
+            text = ' '.join([contact['displayName'], *(e['value'] for e in contact['emails']),
+                             *phones]).casefold()
+            return (all(word in text for word in words)
+                    or len(digits) >= 5 and any(digits in self._phone_key(p) for p in phones))
+
+        return [contact for contact in self._everyone() if matches(contact)] if words else []
+
+    def find_same(self, fields: Dict[str, Any]) -> List[Dict]:
+        """Contacts sharing the name, an email or a phone number with a new contact's fields."""
+        def values(single: str, plural: str) -> List[str]:
+            found = [fields.get(single)] + [
+                e['value'] if isinstance(e, dict) else e.value for e in fields.get(plural) or []]
+            return [value for value in found if value]
+
+        def name_key(given: Optional[str], family: Optional[str]) -> str:
+            return ' '.join(f"{given or ''} {family or ''}".casefold().split())
+
+        name = name_key(fields.get('given_name'), fields.get('family_name'))
+        # A first name alone says too little
+        name = name if ' ' in name else None
+        emails = {value.strip().casefold() for value in values('email', 'emails')}
+        phones = {key for key in map(self._phone_key, values('phone', 'phones')) if len(key) >= 7}
+        if not (name or emails or phones):
+            return []
+
+        return [c for c in self._everyone()
+                if name and name in (name_key(c['givenName'], c['familyName']),
+                                     name_key(c['displayName'], None))
+                or emails & {e['value'].strip().casefold() for e in c['emails']}
+                or phones & {self._phone_key(e['value']) for e in c['phones']}]
+
     def get_other_contacts(self, max_results: int = 100) -> List[Dict]:
         """Get contacts from the 'Other contacts' section of Google Contacts.
         
@@ -551,13 +629,19 @@ class GoogleContactsService:
         family_name = names[0].get('familyName', '') if names else ''
         display_name = names[0].get('displayName', '') if names else f"{given_name} {family_name}".strip()
         
+        def entries(items: List[Dict]) -> List[Dict]:
+            return [{k: item[k] for k in ('value', 'type') if item.get(k)}
+                    for item in items if item.get('value')]
+
         return {
             'resourceName': person.get('resourceName'),
             'givenName': given_name,
             'familyName': family_name,
             'displayName': display_name,
             'email': emails[0].get('value') if emails else None,
-            'phone': phones[0].get('value') if phones else None
+            'phone': phones[0].get('value') if phones else None,
+            'emails': entries(emails),
+            'phones': entries(phones)
         }
     
     def _format_directory_person(self, person: Dict) -> Dict:

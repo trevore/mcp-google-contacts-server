@@ -200,6 +200,7 @@ Creates a new contact in your Google Contacts.
 **Parameters:**
 - `given_name`: First name of the contact
 - Any of the [contact fields](#contact-fields) below
+- `allow_duplicate` (optional): Without it, nothing is created when a saved or "Other" contact has the same name, email or phone number, and those entries are returned instead
 
 **Example:**
 ```python
@@ -212,6 +213,7 @@ Updates an existing contact with new information.
 **Parameters:**
 - `resource_name`: Contact resource name (people/*)
 - Any of the [contact fields](#contact-fields) below. Fields that are left out stay as they are.
+- `resource_name` can also be an "Other contacts" entry (otherContacts/*), which is then saved to your contacts first.
 - `clear` (optional): Names of fields to empty, e.g. `["birthday", "websites"]`. Blank values are ignored, so this is the only way to remove something.
 
 `email`, `phone` and `address` replace the first entry and keep the others. List fields and `notes` are replaced as a whole. The result shows the contact before and after the update.
@@ -251,7 +253,7 @@ delete_contact(resource_name="people/c12345678901234567")
 ```
 
 #### 🔍 `search_contacts`
-Searches your contacts by name, email, or phone number.
+Searches your saved contacts and "Other contacts" by name, email, or phone number, like the Google Contacts website does. Every email and phone number of a contact counts, and phone numbers match whatever their layout.
 
 **Parameters:**
 - `query`: Search term to find in contacts

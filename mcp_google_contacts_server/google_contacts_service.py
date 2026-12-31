@@ -160,7 +160,12 @@ class GoogleContactsService:
                 changed = True
 
             if changed:
-                self._save_credentials(creds)
+                try:
+                    self._save_credentials(creds)
+                except OSError as e:
+                    # A full disk is no reason to refuse work: these credentials are good, and
+                    # the file still holds the refresh token.
+                    log(f"Could not save the token: {e}")
 
             # Build and return the Google Contacts service
             return build('people', 'v1', credentials=creds)
@@ -291,19 +296,19 @@ class GoogleContactsService:
         Raises:
             GoogleContactsError: If contact cannot be found or API request fails
         """
+        others = []
         try:
             if not identifier.startswith('people/'):
                 # An email address, or an entry of 'Other contacts', which
                 # Google offers no way to read one by one
-                match = next(
-                    (c for c in self._everyone() if c['resourceName'] == identifier
-                     or identifier.casefold() in (e['value'].casefold() for e in c['emails'])),
-                    None
-                )
+                match, *others = [
+                    c for c in self._everyone() if c['resourceName'] == identifier
+                    or identifier.casefold() in (e['value'].casefold() for e in c['emails'])
+                ] or [None]
                 if not match:
                     raise GoogleContactsError(f"No contact found for {identifier}")
                 if self.is_other(match):
-                    return match
+                    return {**match, 'same_email': others}
                 identifier = match['resourceName']
 
             person = self.service.people().get(
@@ -313,6 +318,7 @@ class GoogleContactsService:
             saved, profile = self._split_profile(person)
             contact = self._format_details(saved)
             contact['profile'] = self._not_in(describe(profile), contact)
+            contact['same_email'] = others
             return contact
         
         except HttpError as error:

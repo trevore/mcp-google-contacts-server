@@ -99,6 +99,7 @@ class TestGetContact:
         api.people.return_value.connections.return_value.list.side_effect = paged_list_mock(
             pages, "connections"
         )
+        api.otherContacts.return_value.list.side_effect = paged_list_mock([[]], "otherContacts")
         full = {**person("Alice", email="alice@x.com"), "biographies": [{"value": "Hi"}]}
         api.people.return_value.get.return_value.execute.return_value = full
         contact = make_service(api).get_contact("alice@x.com")
@@ -219,6 +220,16 @@ class TestAuth:
         svc._save_credentials(svc._load_credentials())
         assert (svc.token_path.stat().st_mode & 0o777) == 0o600
         assert (svc.token_path.parent.stat().st_mode & 0o777) == 0o700
+
+    def test_unsaved_token_still_works(self, tmp_path, monkeypatch):
+        svc = self._bare_service(tmp_path)
+        creds = MagicMock(valid=False, refresh_token="r")
+        creds.refresh.side_effect = lambda _: setattr(creds, "valid", True)
+        creds.to_json.side_effect = OSError("disk full")
+        monkeypatch.setattr(svc, "_load_credentials", lambda: creds)
+        monkeypatch.setattr(
+            "mcp_google_contacts_server.google_contacts_service.build", lambda *a, **k: "api")
+        assert svc._authenticate() == "api"
 
     def test_failed_save_keeps_the_old_token(self, tmp_path, monkeypatch):
         svc = self._bare_service(tmp_path)

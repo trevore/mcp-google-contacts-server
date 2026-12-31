@@ -85,6 +85,11 @@ def format_contact(contact: Dict[str, Any]) -> str:
         parts.append(f"ID: {contact['resourceName']}")
         if contact["resourceName"].startswith("otherContacts/"):
             parts.append("Saved: no, only in Other contacts")
+
+    if contact.get("same_email"):
+        parts.append("Others with this email: " + ", ".join(
+            f"{c.get('displayName') or c.get('company') or 'no name'} ({c['resourceName']})"
+            for c in contact["same_email"]))
         
     return "\n".join(parts) if parts else "Contact has no details"
 

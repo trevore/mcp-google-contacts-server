@@ -289,6 +289,14 @@ def test_search_finds_a_company_a_nickname_and_accents(call):
     assert "ID: people/c1" in call("list_contacts", name_filter="plumb")
 
 
+def test_get_by_email_names_the_others_who_share_it(call):
+    assert "Others with this email" not in call("get_contact", identifier="b@example.com")
+    call.api.other = [{**OTHER, "emailAddresses": [{"value": "B@example.com"}]}]
+    text = call("get_contact", identifier="b@example.com")
+    assert "ID: people/c1" in text
+    assert text.endswith("Others with this email: Carl Sample (otherContacts/c9)")
+
+
 def test_lists_say_when_there_are_more(call):
     call.api.other = [OTHER, {**OTHER, "resourceName": "otherContacts/c8"}]
     text = call("get_other_contacts", max_results=1)

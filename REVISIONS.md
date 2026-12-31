@@ -6,8 +6,10 @@ This document details the modifications applied to the `rayanzaki/mcp-google-con
 
 - **Bug fix:** tools run one at a time. They share one Google connection, and
   calls at the same moment could get each other's answers.
-- `search_contacts` and the name filter of `list_contacts` also look at the
-  company and nickname and ignore accents; lists show both.
+- `search_contacts` also looks at the company and nickname and ignores accents;
+  lists show both. The name filter of `list_contacts` ignores accents too, and
+  goes by the company for a contact without a name.
+- `get_contact` by email names the other contacts with that email.
 - A list that is cut off at `max_results` says so.
 - `get_contact` shows details from the person's own Google profile apart from
   what is saved in the contact, so they are not written back into it.
@@ -15,7 +17,8 @@ This document details the modifications applied to the `rayanzaki/mcp-google-con
   names could not be read back, and an "Other contacts" entry that was saved but
   not updated reports its new ID.
 - No access to a Workspace directory is an error, not "nobody found".
-- The token file is replaced in one step, so a full disk cannot destroy it.
+- The token file is replaced in one step, so a full disk cannot destroy it, and
+  tools keep working when it cannot be saved.
 - Tokens that no person signed in for (Auth0 client credentials) are refused.
 
 ## Search covers "Other contacts" — trevore (2026-12-29)

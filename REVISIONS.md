@@ -2,6 +2,22 @@
 
 This document details the modifications applied to the `rayanzaki/mcp-google-contacts-server` repository to enable successful installation and operation as a Python package.
 
+## Fixes from a review — trevore (2026-12-31)
+
+- **Bug fix:** tools run one at a time. They share one Google connection, and
+  calls at the same moment could get each other's answers.
+- `search_contacts` and the name filter of `list_contacts` also look at the
+  company and nickname and ignore accents; lists show both.
+- A list that is cut off at `max_results` says so.
+- `get_contact` shows details from the person's own Google profile apart from
+  what is saved in the contact, so they are not written back into it.
+- A change that Google saved is no longer reported as failed when only the label
+  names could not be read back, and an "Other contacts" entry that was saved but
+  not updated reports its new ID.
+- No access to a Workspace directory is an error, not "nobody found".
+- The token file is replaced in one step, so a full disk cannot destroy it.
+- Tokens that no person signed in for (Auth0 client credentials) are refused.
+
 ## Search covers "Other contacts" — trevore (2026-12-29)
 
 Google keeps people it collected from email in a separate list, "Other

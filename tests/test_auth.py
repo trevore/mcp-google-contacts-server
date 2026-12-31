@@ -12,8 +12,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from fastmcp.server.auth import RemoteAuthProvider
-from fastmcp.server.auth.providers.jwt import JWTVerifier
-from mcp_google_contacts_server.auth import build_auth
+from mcp_google_contacts_server.auth import PersonVerifier, build_auth
 
 ISSUER = "https://test-tenant.us.auth0.com/"
 AUDIENCE = "https://gcontacts.ellermann.net/mcp"
@@ -39,7 +38,7 @@ def keys():
 
 
 def _verifier(pub_pem):
-    return JWTVerifier(public_key=pub_pem, issuer=ISSUER, audience=AUDIENCE, algorithm="RS256")
+    return PersonVerifier(public_key=pub_pem, issuer=ISSUER, audience=AUDIENCE, algorithm="RS256")
 
 
 def _mint(priv_pem, **override):
@@ -79,6 +78,21 @@ def test_token_signed_by_other_key_rejected(keys):
     assert _verify(_verifier(pub), _mint(other_priv)) is None
 
 
+@pytest.mark.parametrize("claims", [
+    {"sub": "someclient@clients"}, {"gty": "client-credentials"},
+    {"gty": ["client-credentials"]}, {"sub": None}, {"sub": ""},
+])
+def test_token_without_a_person_rejected(keys, claims):
+    priv, pub = keys
+    assert _verify(_verifier(pub), _mint(priv, **claims)) is None
+
+
+@pytest.mark.parametrize("gty", ["authorization_code", "refresh_token", ["refresh_token", "authorization_code"]])
+def test_token_from_a_sign_in_or_refresh_accepted(keys, gty):
+    priv, pub = keys
+    assert _verify(_verifier(pub), _mint(priv, gty=gty, sub="google-oauth2|1")) is not None
+
+
 def test_build_auth_none_without_env():
     assert build_auth({}) is None
 
@@ -91,3 +105,4 @@ def test_build_auth_returns_resource_provider_with_env():
         "MCP_BASE_URL": "https://gcontacts.ellermann.net",
     })
     assert isinstance(provider, RemoteAuthProvider)
+    assert isinstance(provider.token_verifier, PersonVerifier)

@@ -76,6 +76,10 @@ def format_contact(contact: Dict[str, Any]) -> str:
 
     if contact.get("notes"):
         parts.append(f"Notes: {contact['notes']}")
+
+    if contact.get("profile"):
+        parts.append("From this person's own Google profile, not saved in the contact:")
+        parts.extend(f"  {line}" for line in format_contact(contact["profile"]).splitlines())
         
     if contact.get("resourceName"):
         parts.append(f"ID: {contact['resourceName']}")

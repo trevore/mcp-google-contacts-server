@@ -12,8 +12,31 @@ Auth0 is the authorization server — Google federation is only the login.
 import os
 from typing import Optional
 
-from fastmcp.server.auth import RemoteAuthProvider
+from fastmcp.server.auth import AccessToken, RemoteAuthProvider
 from fastmcp.server.auth.providers.jwt import JWTVerifier
+
+from mcp_google_contacts_server.config import log
+
+
+class PersonVerifier(JWTVerifier):
+    """Accepts only tokens that a person signed in for.
+
+    Auth0 can also give a token to a program (the client-credentials grant).
+    Nobody signs in for that, so the login Action that lets only the owner in
+    never runs. Such a token names the program itself: `<client id>@clients`.
+    """
+
+    async def load_access_token(self, token: str) -> Optional[AccessToken]:
+        found = await super().load_access_token(token)
+        if found is None:
+            return None
+        subject = str(found.claims.get("sub") or "")
+        grant = found.claims.get("gty")
+        grants = grant if isinstance(grant, list) else [grant]
+        if not subject or subject.endswith("@clients") or "client-credentials" in grants:
+            log("Refused a token that no person signed in for.")
+            return None
+        return found
 
 
 def build_auth(env: Optional[dict] = None) -> Optional[RemoteAuthProvider]:
@@ -34,7 +57,7 @@ def build_auth(env: Optional[dict] = None) -> Optional[RemoteAuthProvider]:
     if not (issuer and jwks_uri and audience and base_url):
         return None
 
-    verifier = JWTVerifier(
+    verifier = PersonVerifier(
         jwks_uri=jwks_uri,
         issuer=issuer,
         audience=audience,

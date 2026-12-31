@@ -3,7 +3,13 @@
 Tools are deliberately synchronous (`def`, not `async def`): the Google API
 client is blocking, and FastMCP runs sync tools in a worker thread so a slow
 Google call doesn't stall the event loop for concurrent requests.
+
+They still run one at a time (`one_at_a_time`): they share one Google client,
+whose single connection is not thread-safe. Two calls at once could get each
+other's answers, and two creates could both miss the other as a duplicate.
 """
+import functools
+import threading
 from typing import Dict, List, Optional, Any, Union
 from fastmcp import FastMCP
 import traceback
@@ -17,6 +23,29 @@ from mcp_google_contacts_server.fields import (
 
 # Global service instance
 contacts_service = None
+
+_tool_lock = threading.Lock()
+
+def one_at_a_time(tool):
+    """Make a tool wait until no other tool is using the Google client."""
+    @functools.wraps(tool)
+    def wrapper(*args, **kwargs):
+        with _tool_lock:
+            return tool(*args, **kwargs)
+    return wrapper
+
+def cut(items: List, max_results: int, format_items) -> str:
+    """Format at most max_results items, and say so when there were more.
+
+    Args:
+        items: What was found; one more than max_results is enough
+        max_results: How many to show
+        format_items: Formatter for the list
+    """
+    text = format_items(items[:max_results])
+    if len(items) > max_results:
+        text += f"\nThere are more than these {max_results}; raise max_results to see them."
+    return text
 
 SERVICE_UNAVAILABLE = ("Error: Google Contacts service is not available. "
                        "Please check your credentials.")
@@ -69,6 +98,7 @@ def register_tools(mcp: FastMCP) -> None:
     """
     
     @mcp.tool()
+    @one_at_a_time
     def list_contacts(name_filter: Optional[str] = None, max_results: int = 100) -> str:
         """List all contacts or filter by name.
         
@@ -81,12 +111,14 @@ def register_tools(mcp: FastMCP) -> None:
             return SERVICE_UNAVAILABLE
 
         try:
-            contacts = service.list_contacts(name_filter, max_results)
-            return format_contacts_list(contacts)
+            max_results = max_results or config.default_max_results
+            contacts = service.list_contacts(name_filter, max_results + 1)
+            return cut(contacts, max_results, format_contacts_list)
         except Exception as e:
             return f"Error: Failed to list contacts - {str(e)}"
 
     @mcp.tool()
+    @one_at_a_time
     def get_contact(identifier: str) -> str:
         """Get a contact with all its details, by resource name or email.
         
@@ -104,6 +136,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to get contact - {str(e)}"
 
     @mcp.tool()
+    @one_at_a_time
     def create_contact(
         given_name: str,
         middle_name: Optional[str] = None,
@@ -186,6 +219,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to create contact - {str(e)}"
 
     @mcp.tool()
+    @one_at_a_time
     def update_contact(
         resource_name: str,
         given_name: Optional[str] = None,
@@ -269,6 +303,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to update contact - {str(e)}"
 
     @mcp.tool()
+    @one_at_a_time
     def delete_contact(resource_name: str) -> str:
         """Delete a contact by resource name.
         
@@ -289,6 +324,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to delete contact - {str(e)}"
 
     @mcp.tool()
+    @one_at_a_time
     def search_contacts(query: str, max_results: int = 10) -> str:
         """Search contacts by name, email, or phone number.
 
@@ -316,6 +352,7 @@ def register_tools(mcp: FastMCP) -> None:
             return f"Error: Failed to search contacts - {str(e)}"
 
     @mcp.tool()
+    @one_at_a_time
     def list_workspace_users(query: Optional[str] = None, max_results: int = 50) -> str:
         """List Google Workspace users in your organization's directory.
         
@@ -331,12 +368,13 @@ def register_tools(mcp: FastMCP) -> None:
             return SERVICE_UNAVAILABLE
 
         try:
-            workspace_users = service.list_directory_people(query=query, max_results=max_results)
-            return format_directory_people(workspace_users, query)
+            workspace_users = service.list_directory_people(query=query, max_results=max_results + 1)
+            return cut(workspace_users, max_results, lambda people: format_directory_people(people, query))
         except Exception as e:
             return f"Error: Failed to list Google Workspace users - {str(e)}"
 
     @mcp.tool()
+    @one_at_a_time
     def search_directory(query: str, max_results: int = 20) -> str:
         """Search for people specifically in the Google Workspace directory.
         
@@ -351,12 +389,13 @@ def register_tools(mcp: FastMCP) -> None:
             return SERVICE_UNAVAILABLE
 
         try:
-            results = service.search_directory(query, max_results)
-            return format_directory_people(results, query)
+            results = service.search_directory(query, max_results + 1)
+            return cut(results, max_results, lambda people: format_directory_people(people, query))
         except Exception as e:
             return f"Error: Failed to search directory - {str(e)}"
 
     @mcp.tool()
+    @one_at_a_time
     def get_other_contacts(max_results: int = 50) -> str:
         """Retrieve contacts from the 'Other contacts' section.
         
@@ -371,16 +410,16 @@ def register_tools(mcp: FastMCP) -> None:
             return SERVICE_UNAVAILABLE
 
         try:
-            other_contacts = service.get_other_contacts(max_results)
+            other_contacts = service.get_other_contacts(max_results + 1)
             
             if not other_contacts:
                 return "No 'Other contacts' found in your Google account."
             
             # Count how many have email addresses
-            with_email = sum(1 for c in other_contacts if c.get('email'))
+            with_email = sum(1 for c in other_contacts[:max_results] if c.get('email'))
             
             # Format and return the results
-            formatted_list = format_contacts_list(other_contacts)
+            formatted_list = cut(other_contacts, max_results, format_contacts_list)
             return f"Other Contacts (people you've interacted with but haven't added):\n\n{formatted_list}\n\n{with_email} of these contacts have email addresses."
         except Exception as e:
             return f"Error: Failed to retrieve other contacts - {str(e)}"

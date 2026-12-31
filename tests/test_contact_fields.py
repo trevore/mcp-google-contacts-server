@@ -1,6 +1,8 @@
 """Creating and editing contact details, through the MCP tools and a fake People API."""
 import asyncio
 import copy
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -50,11 +52,12 @@ class FakePeopleApi:
     def get(self, resourceName, personFields, sources=None):
         return Call(lambda: copy.deepcopy(self.contact))
 
-    def createContact(self, body, personFields):
+    def createContact(self, body, personFields, sources):
         self.contact = {"resourceName": "people/c1", "etag": "e1", **copy.deepcopy(body)}
         return self.get("people/c1", personFields)
 
-    def updateContact(self, resourceName, updatePersonFields, personFields, body):
+    def updateContact(self, resourceName, updatePersonFields, personFields, sources, body):
+        assert sources == ["READ_SOURCE_TYPE_CONTACT"]
         assert body["etag"] == self.contact["etag"]
         self.update_mask = updatePersonFields.split(",")
         assert set(body) - {"resourceName", "etag", "metadata"} == set(self.update_mask)
@@ -276,6 +279,95 @@ def test_other_contact_can_be_read_saved_and_edited(call):
     assert call("update_contact", resource_name="otherContacts/c9").startswith("Saved")
     text = call("update_contact", resource_name="otherContacts/c9", notes="Hi")
     assert "Notes: Hi" in text and "Email: carl@example.com" in text
+
+
+def test_search_finds_a_company_a_nickname_and_accents(call):
+    call.api.contact = {"resourceName": "people/c1", "organizations": [{"name": "Acme Plumbing"}],
+                        "nicknames": [{"value": "Zoë"}]}
+    for query in ("acme", "zoe", "Zoë"):
+        assert "Company: Acme Plumbing" in call("search_contacts", query=query)
+    assert "ID: people/c1" in call("list_contacts", name_filter="plumb")
+
+
+def test_get_by_email_names_the_others_who_share_it(call):
+    assert "Others with this email" not in call("get_contact", identifier="b@example.com")
+    call.api.other = [{**OTHER, "emailAddresses": [{"value": "B@example.com"}]}]
+    text = call("get_contact", identifier="b@example.com")
+    assert "ID: people/c1" in text
+    assert text.endswith("Others with this email: Carl Sample (otherContacts/c9)")
+
+
+def test_lists_say_when_there_are_more(call):
+    call.api.other = [OTHER, {**OTHER, "resourceName": "otherContacts/c8"}]
+    text = call("get_other_contacts", max_results=1)
+    assert "Found 1 contact(s)\nThere are more than these 1" in text and "\n1 of these" in text
+    assert "There are more" not in call("get_other_contacts", max_results=2)
+    assert "There are more" not in call("list_contacts", max_results=1)
+
+
+def test_profile_details_are_kept_apart(call):
+    profile = {"metadata": {"source": {"type": "PROFILE"}}}
+    call.api.contact["emailAddresses"] += [{"value": "own@example.com", **profile},
+                                           {"value": "b@example.com", **profile}]
+    text = call("get_contact", identifier="people/c1")
+    saved, extra = text.split("From this person's own Google profile, not saved in the contact:\n")
+    assert "own@example.com" not in saved
+    assert extra == "  Email: own@example.com\nID: people/c1"
+    call.api.contact = full_contact()
+    assert "Google profile" not in call("get_contact", identifier="people/c1")
+
+
+def test_a_saved_change_is_never_reported_as_failed(call, monkeypatch):
+    listing, calls = call.api.list, []
+
+    def fails_after_the_write(**kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            raise TimeoutError("timed out")
+        return listing(**kwargs)
+
+    monkeypatch.setattr(call.api, "list", fails_after_the_write)
+    text = update(call, notes="New")
+    assert "Notes: New" in text and "names could not be read back" in text
+
+
+def test_other_contact_that_is_saved_but_not_updated_names_the_new_id(call, monkeypatch):
+    call.api.other = [OTHER]
+    assert "label cannot be blank" in call(
+        "update_contact", resource_name="otherContacts/c9", labels=[" "])
+    assert call.api.contact == full_contact()
+
+    def fails(**_):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(call.api, "updateContact", fails)
+    text = call("update_contact", resource_name="otherContacts/c9", notes="Hi")
+    assert "timed out" in text and "saved in the contacts now, as people/c1" in text
+
+
+def test_tools_use_the_google_client_one_at_a_time(monkeypatch):
+    busy, overlaps = threading.Lock(), []
+
+    class Service:
+        def get_contact(self, identifier):
+            if not busy.acquire(blocking=False):
+                overlaps.append(identifier)
+                return {}
+            time.sleep(0.02)
+            busy.release()
+            return {"resourceName": identifier}
+
+    monkeypatch.setattr(tools, "contacts_service", Service())
+    mcp = FastMCP("test")
+    tools.register_tools(mcp)
+
+    async def go():
+        async with Client(mcp) as client:
+            return await asyncio.gather(*(
+                client.call_tool("get_contact", {"identifier": f"people/{i}"}) for i in range(5)))
+
+    texts = [r.content[0].text for r in asyncio.run(go())]
+    assert not overlaps and texts == [f"ID: people/{i}" for i in range(5)]
 
 
 def test_dates():

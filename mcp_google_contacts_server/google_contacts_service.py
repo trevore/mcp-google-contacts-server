@@ -1,7 +1,8 @@
 import json
 import os
 import re
-from typing import Dict, Iterator, List, Optional, Union, Any
+import unicodedata
+from typing import Dict, Iterator, List, Optional, Tuple, Union, Any
 from pathlib import Path
 
 from google.oauth2.credentials import Credentials
@@ -12,6 +13,11 @@ from googleapiclient.errors import HttpError
 
 from mcp_google_contacts_server.config import config, log
 from mcp_google_contacts_server.fields import build_changes, describe
+
+def _plain(text: Optional[str]) -> str:
+    """Text to compare in a search: no upper case and no accents."""
+    decomposed = unicodedata.normalize('NFKD', (text or '').casefold())
+    return ''.join(c for c in decomposed if not unicodedata.combining(c))
 
 class GoogleContactsError(Exception):
     """Exception raised for errors in the Google Contacts service."""
@@ -24,12 +30,19 @@ class GoogleContactsService:
     FETCH_CAP = 10000
 
     # Everything the tools can show or edit on a single contact. Listings read
-    # only the name, email and phone.
+    # only the name, nickname, company, email and phone.
     CONTACT_FIELDS = ('names,nicknames,organizations,emailAddresses,phoneNumbers,addresses,'
                       'urls,relations,events,userDefined,birthdays,biographies,memberships')
 
     MY_CONTACTS = 'contactGroups/myContacts'
     STARRED = 'contactGroups/starred'
+
+    # Only what is saved in the contact, not what the person's own Google profile
+    # says. Google mixes the two when this is left out.
+    SAVED_ONLY = ['READ_SOURCE_TYPE_CONTACT']
+    NO_DIRECTORY = ("this account has no access to a Google Workspace directory (403), "
+                    "so nothing was searched")
+    PROFILE_SOURCES = ('PROFILE', 'DOMAIN_PROFILE', 'ACCOUNT')
 
     def _paged(self, make_request, item_key: str, max_results: int) -> List[Dict]:
         """Collect up to max_results items across all response pages.
@@ -147,7 +160,12 @@ class GoogleContactsService:
                 changed = True
 
             if changed:
-                self._save_credentials(creds)
+                try:
+                    self._save_credentials(creds)
+                except OSError as e:
+                    # A full disk is no reason to refuse work: these credentials are good, and
+                    # the file still holds the refresh token.
+                    log(f"Could not save the token: {e}")
 
             # Build and return the Google Contacts service
             return build('people', 'v1', credentials=creds)
@@ -208,12 +226,15 @@ class GoogleContactsService:
             os.chmod(self.token_path.parent, 0o700)
         except OSError:
             pass
-        with open(self.token_path, 'w') as token:
+        # Written next to the token and then moved over it: a full disk or a kill
+        # halfway must not leave a broken file where the only live token was.
+        temporary = self.token_path.with_name(self.token_path.name + '.tmp')
+        temporary.unlink(missing_ok=True)
+        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as token:
             token.write(creds.to_json())
-        try:
-            os.chmod(self.token_path, 0o600)
-        except OSError:
-            pass
+            token.flush()
+            os.fsync(token.fileno())
+        os.replace(temporary, self.token_path)
         log("New credentials obtained and saved.")
     
     def list_contacts(self, name_filter: Optional[str] = None, 
@@ -240,7 +261,7 @@ class GoogleContactsService:
                 lambda page_token: self.service.people().connections().list(
                     resourceName='people/me',
                     pageSize=min(fetch_cap, 1000),
-                    personFields='names,emailAddresses,phoneNumbers',
+                    personFields='names,nicknames,organizations,emailAddresses,phoneNumbers',
                     sortOrder='FIRST_NAME_ASCENDING',
                     pageToken=page_token
                 ),
@@ -251,7 +272,8 @@ class GoogleContactsService:
             contacts = []
             for person in people:
                 contact = self._format_contact(person)
-                if name_filter and name_filter.lower() not in contact['displayName'].lower():
+                name = contact['displayName'] or contact['company']
+                if name_filter and _plain(name_filter) not in _plain(name):
                     continue
                 contacts.append(contact)
                 if len(contacts) >= max_results:
@@ -274,29 +296,66 @@ class GoogleContactsService:
         Raises:
             GoogleContactsError: If contact cannot be found or API request fails
         """
+        others = []
         try:
             if not identifier.startswith('people/'):
                 # An email address, or an entry of 'Other contacts', which
                 # Google offers no way to read one by one
-                match = next(
-                    (c for c in self._everyone() if c['resourceName'] == identifier
-                     or identifier.casefold() in (e['value'].casefold() for e in c['emails'])),
-                    None
-                )
+                match, *others = [
+                    c for c in self._everyone() if c['resourceName'] == identifier
+                    or identifier.casefold() in (e['value'].casefold() for e in c['emails'])
+                ] or [None]
                 if not match:
                     raise GoogleContactsError(f"No contact found for {identifier}")
                 if self.is_other(match):
-                    return match
+                    return {**match, 'same_email': others}
                 identifier = match['resourceName']
 
             person = self.service.people().get(
                 resourceName=identifier,
                 personFields=self.CONTACT_FIELDS
             ).execute()
-            return self._format_details(person)
+            saved, profile = self._split_profile(person)
+            contact = self._format_details(saved)
+            contact['profile'] = self._not_in(describe(profile), contact)
+            contact['same_email'] = others
+            return contact
         
         except HttpError as error:
             raise GoogleContactsError(f"Error getting contact: {error}")
+
+    @classmethod
+    def _split_profile(cls, person: Dict) -> Tuple[Dict, Dict]:
+        """The person as saved in the contact, and what comes from their Google profile."""
+        def is_profile(entry: Any) -> bool:
+            return (isinstance(entry, dict) and entry.get('metadata', {}).get('source', {})
+                    .get('type') in cls.PROFILE_SOURCES)
+
+        saved, profile = {}, {}
+        for field, value in person.items():
+            if not isinstance(value, list):
+                saved[field] = value
+                continue
+            saved[field] = [entry for entry in value if not is_profile(entry)]
+            profile[field] = [entry for entry in value if is_profile(entry)]
+        return saved, profile
+
+    @staticmethod
+    def _not_in(details: Dict[str, Any], contact: Dict[str, Any]) -> Dict[str, Any]:
+        """The details that the contact does not already have, whatever their label."""
+        def unlabelled(item: Dict) -> Dict:
+            return {k: v for k, v in item.items() if k != 'type'}
+
+        extra = {}
+        for key, value in details.items():
+            if isinstance(value, list):
+                known = [unlabelled(item) for item in contact.get(key) or []]
+                value = [item for item in value if unlabelled(item) not in known]
+            elif value == contact.get(key):
+                continue
+            if value:
+                extra[key] = value
+        return extra
     
     def create_contact(self, **fields: Any) -> Dict:
         """Create a new contact.
@@ -308,9 +367,10 @@ class GoogleContactsService:
             body = self._changes(fields, {})
             person = self.service.people().createContact(
                 personFields=self.CONTACT_FIELDS,
+                sources=self.SAVED_ONLY,
                 body=body
             ).execute()
-            return self._format_details(person)
+            return self._format_details(person, written=True)
         
         except ValueError as error:
             raise GoogleContactsError(str(error))
@@ -330,27 +390,31 @@ class GoogleContactsService:
         Returns:
             The updated contact, with the contact as it was under 'previous'
         """
+        note = ''
         try:
             saving = resource_name.startswith('otherContacts/')
             if saving:
-                build_changes(fields, {})  # reject bad fields before saving anything
+                # Reject bad fields before saving anything
+                build_changes(fields, {})
+                self._clean_labels(fields.get('labels') or [])
                 resource_name = self.service.otherContacts().copyOtherContactToMyContactsGroup(
                     resourceName=resource_name,
                     body={'copyMask': 'names,emailAddresses,phoneNumbers'}
                 ).execute()['resourceName']
+                note = f" (the entry is saved in the contacts now, as {resource_name}; use that ID)"
 
-            # Only the saved contact, not the person's own Google profile, whose
-            # details would otherwise be copied into the contact
+            # Not the person's own Google profile, whose details would otherwise
+            # be copied into the contact
             person = self.service.people().get(
                 resourceName=resource_name,
                 personFields=self.CONTACT_FIELDS + ',metadata',
-                sources=['READ_SOURCE_TYPE_CONTACT']
+                sources=self.SAVED_ONLY
             ).execute()
 
             changes = self._changes(fields, person)
             if not changes:
                 if saving:
-                    return self._format_details(person)
+                    return self._format_details(person, written=True)
                 raise GoogleContactsError("Nothing to update: no fields were given")
 
             previous = self._format_details(person)
@@ -359,6 +423,7 @@ class GoogleContactsService:
                 resourceName=resource_name,
                 updatePersonFields=','.join(changes),
                 personFields=self.CONTACT_FIELDS,
+                sources=self.SAVED_ONLY,
                 body={
                     'resourceName': resource_name,
                     'etag': person.get('etag'),
@@ -366,12 +431,14 @@ class GoogleContactsService:
                     **changes
                 }
             ).execute()
-            return {**self._format_details(updated), 'previous': previous}
+            return {**self._format_details(updated, written=True), 'previous': previous}
         
+        except GoogleContactsError:
+            raise
         except ValueError as error:
-            raise GoogleContactsError(str(error))
-        except HttpError as error:
-            raise GoogleContactsError(f"Error updating contact: {error}")
+            raise GoogleContactsError(f"{error}{note}")
+        except Exception as error:  # also a lost connection, which must not hide the note
+            raise GoogleContactsError(f"Error updating contact: {error}{note}")
 
     def _changes(self, fields: Dict[str, Any], person: Dict) -> Dict[str, List[Dict]]:
         """People API fields to write, including memberships."""
@@ -386,6 +453,13 @@ class GoogleContactsService:
                 for group in memberships
             ]
         return changes
+
+    @staticmethod
+    def _clean_labels(labels: List[str]) -> List[str]:
+        labels = [label.strip() for label in labels]
+        if not all(labels):
+            raise ValueError("a label cannot be blank")
+        return labels
 
     @staticmethod
     def _group_names(person: Dict) -> List[str]:
@@ -417,13 +491,11 @@ class GoogleContactsService:
         groups = self._group_names(person) or [self.MY_CONTACTS]
 
         if labels is not None:
+            labels = self._clean_labels(labels)
             existing = self._labels()
             by_name = {name.casefold(): group for group, name in existing.items()}
             groups = [group for group in groups if group not in existing]
             for label in labels:
-                label = label.strip()
-                if not label:
-                    raise ValueError("a label cannot be blank")
                 if label.casefold() not in by_name:
                     created = self.service.contactGroups().create(
                         body={'contactGroup': {'name': label}}
@@ -437,15 +509,27 @@ class GoogleContactsService:
                 groups.append(self.STARRED)
         return list(dict.fromkeys(groups))
 
-    def _format_details(self, person: Dict) -> Dict[str, Any]:
-        """Format a person with every detail, on top of the listing's fields."""
+    def _format_details(self, person: Dict, written: bool = False) -> Dict[str, Any]:
+        """Format a person with every detail, on top of the listing's fields.
+
+        Args:
+            person: The person as Google returned it
+            written: Whether this is the result of a write. Looking up the names of
+                its labels is a call of its own, and when that fails the write still
+                happened and must not be reported as failed.
+        """
         contact = {**self._format_contact(person), **describe(person)}
         groups = self._group_names(person)
         if self.STARRED in groups:
             contact['starred'] = True
         if set(groups) - {self.MY_CONTACTS, self.STARRED}:
-            names = self._labels()
-            contact['labels'] = [names[group] for group in groups if group in names]
+            try:
+                names = self._labels()
+                contact['labels'] = [names[group] for group in groups if group in names]
+            except Exception:
+                if not written:
+                    raise
+                contact['labels'] = ['(saved, but their names could not be read back)']
         return contact
     
     def delete_contact(self, resource_name: str) -> Dict:
@@ -497,10 +581,8 @@ class GoogleContactsService:
             return [self._format_directory_person(person) for person in people]
 
         except HttpError as error:
-            # Handle gracefully if not a Google Workspace account
             if error.resp.status == 403:
-                log("Directory API access forbidden. This may not be a Google Workspace account.")
-                return []
+                raise GoogleContactsError(self.NO_DIRECTORY)
             raise GoogleContactsError(f"Error listing directory people: {error}")
     
     def search_directory(self, query: str, max_results: int = 20) -> List[Dict]:
@@ -531,8 +613,7 @@ class GoogleContactsService:
 
         except HttpError as error:
             if error.resp.status == 403:
-                log("Directory search access forbidden. This may not be a Google Workspace account.")
-                return []
+                raise GoogleContactsError(self.NO_DIRECTORY)
             raise GoogleContactsError(f"Error searching directory: {error}")
     
     @staticmethod
@@ -555,15 +636,15 @@ class GoogleContactsService:
         return re.sub(r'\D', '', text)[-9:]
 
     def search_contacts(self, query: str) -> List[Dict]:
-        """Find saved and 'Other' contacts by name, email or phone number."""
-        words = query.casefold().split()
+        """Find saved and 'Other' contacts by name, nickname, company, email or phone number."""
+        words = _plain(query).split()
         is_phone = re.fullmatch(r'[\d\s()+./-]+', query) is not None
         digits = self._phone_key(query) if is_phone else ''
 
         def matches(contact: Dict) -> bool:
             phones = [entry['value'] for entry in contact['phones']]
-            text = ' '.join([contact['displayName'], *(e['value'] for e in contact['emails']),
-                             *phones]).casefold()
+            text = _plain(' '.join([contact['displayName'], contact['nickname'], contact['company'],
+                                    *(e['value'] for e in contact['emails']), *phones]))
             return (all(word in text for word in words)
                     or len(digits) >= 5 and any(digits in self._phone_key(p) for p in phones))
 
@@ -638,6 +719,8 @@ class GoogleContactsService:
             'givenName': given_name,
             'familyName': family_name,
             'displayName': display_name,
+            'nickname': (person.get('nicknames') or [{}])[0].get('value', ''),
+            'company': (person.get('organizations') or [{}])[0].get('name', ''),
             'email': emails[0].get('value') if emails else None,
             'phone': phones[0].get('value') if phones else None,
             'emails': entries(emails),
